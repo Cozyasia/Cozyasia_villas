@@ -46,16 +46,19 @@ def _photo_paths(ids, directory):
         result.append(str(path))
     return result
 
-async def _publish(lot, caption, ids, channel_name):
+async def _publish(lot, caption, ids, channel_name, replace=False):
     client = await mtproto_user_client._new_client(cozy_catalog)
     if client is None:
         raise RuntimeError("MTProto session unavailable")
     try:
         channel = await client.get_entity(channel_name)
         recent = await client.get_messages(channel, limit=300)
-        for msg in recent:
-            if publication_safety.lot_from_message(msg) == lot or re.search(r"(?i)(?:лот|lot)\s*[№#]?\s*" + re.escape(lot) + r"(?!\d)", getattr(msg, "message", "") or ""):
-                return "https://t.me/" + channel_name + "/" + str(msg.id), "already"
+        matches = [msg for msg in recent if publication_safety.lot_from_message(msg) == lot or re.search(r"(?i)(?:лот|lot)\s*[№#]?\s*" + re.escape(lot) + r"(?!\d)", getattr(msg, "message", "") or "")]
+        if matches and not replace:
+            return "https://t.me/" + channel_name + "/" + str(matches[0].id), "already"
+        if matches and replace:
+            await client.delete_messages(channel, [msg.id for msg in matches])
+            LOG.info("QUEUE_REPLACED_OLD_MESSAGES lot=%s count=%s", lot, len(matches))
         text, entities = telethon_html.parse(caption)
         text, entities, upgraded = mtproto_user_client.upgrade_text(text, entities, lot)
         if not upgraded:
@@ -111,7 +114,7 @@ def run_once():
             except Exception:
                 LOG.exception("Reconciliation failed for lot %s", lot)
             continue
-        if status != "ready":
+        if status not in ("ready", "replace"):
             continue
         if not lot or not channel or not caption:
             ws.update_cell(row_number, 6, "Missing required queue data")
@@ -124,7 +127,7 @@ def run_once():
             continue
         ws.update_cell(row_number, 2, "processing")
         try:
-            link, outcome = asyncio.run(_publish(lot, caption, ids, channel))
+            link, outcome = asyncio.run(_publish(lot, caption, ids, channel, replace=(status == "replace")))
             ws.update_cell(row_number, 5, link)
             ws.update_cell(row_number, 6, outcome)
             ws.update_cell(row_number, 2, "published")
