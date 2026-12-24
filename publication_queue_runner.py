@@ -19,6 +19,11 @@ SHEET = "PublicationQueue"
 EXPECTED = ("lot", "status", "caption_html", "photo_drive_ids", "telegram_url", "error", "updated_at", "channel")
 
 def _sheet():
+    try:
+        _raw_creds = json.loads(os.environ.get("GOOGLE_CREDS_JSON", "{}"))
+        LOG.info("QUEUE_SERVICE_ACCOUNT_EMAIL %s", _raw_creds.get("client_email", ""))
+    except Exception:
+        pass
     return cozy_catalog._client().open_by_key(cozy_catalog.SHEET_ID).worksheet(SHEET)
 
 def _photo_paths(ids, directory):
