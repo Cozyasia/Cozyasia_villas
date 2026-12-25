@@ -204,6 +204,7 @@ def _history_state_factory(news, history_days: int = 14):
         used_urls: set[str] = set()
         event_keys: set[str] = set()
         event_signatures: set[str] = set()
+        media_hashes: set[str] = set()
         try:
             reference = datetime.fromisoformat(day).replace(tzinfo=timezone.utc)
         except Exception:
@@ -243,6 +244,8 @@ def _history_state_factory(news, history_days: int = 14):
                             event_keys.add(value[len("event_key:"):])
                         elif value.startswith("event_signature:"):
                             event_signatures.add(value[len("event_signature:"):])
+                        elif value.startswith("media_hash:"):
+                            media_hashes.add(value[len("media_hash:"):])
                         elif value.startswith(("http://", "https://")):
                             used_urls.add(value)
         except Exception:
@@ -254,6 +257,7 @@ def _history_state_factory(news, history_days: int = 14):
             "used_urls": used_urls,
             "event_keys": event_keys,
             "event_signatures": event_signatures,
+            "media_hashes": media_hashes,
         }
 
     return _history_state
@@ -304,7 +308,8 @@ def _google_candidates() -> list[dict]:
                 title = _strip(node.findtext("title"))
                 link = _strip(node.findtext("link"))
                 date = _strip(node.findtext("pubDate"))
-                desc = _strip(node.findtext("description"))
+                raw_desc = node.findtext("description") or ""
+                desc = _strip(raw_desc)
                 source_node = node.find("source")
                 source_name = _strip(
                     source_node.text if source_node is not None else ""
@@ -314,6 +319,13 @@ def _google_candidates() -> list[dict]:
                     if source_node is not None
                     else ""
                 )
+                article_url = ""
+                from samui_news_media import _article_url
+                for candidate in re.findall(r'href=["\']([^"\']+)["\']', raw_desc, re.I):
+                    candidate = html.unescape(candidate)
+                    if _article_url(candidate, source_url):
+                        article_url = candidate
+                        break
                 key = link or title.lower()
                 body = f"{title} {desc}"
                 if not title or not link or key in seen or not _geo_match(body):
@@ -327,6 +339,7 @@ def _google_candidates() -> list[dict]:
                         "source_name": source_name or "Google News",
                         "source_url": source_url,
                         "source_kind": "google_news",
+                        "article_url": article_url,
                         "text": desc or title,
                     }
                 )
@@ -463,6 +476,32 @@ async def _telegram_candidates(mt, catalog, target_channel: str):
         await client.disconnect()
 
 
+def _facebook_media(post):
+    assets = []
+    incomplete = False
+
+    def walk(attachments):
+        nonlocal incomplete
+        for attachment in attachments:
+            children = (attachment.get("subattachments") or {}).get("data", [])
+            if children:
+                walk(children)
+                continue
+            kind = str(attachment.get("type") or "").lower()
+            media = attachment.get("media") or {}
+            image = (media.get("image") or {}).get("src")
+            video = media.get("source") or media.get("src")
+            if "video" in kind:
+                if video:
+                    assets.append({"kind": "video", "url": video, "label": "original Facebook video"})
+                else:
+                    incomplete = True
+            elif image and "photo" in kind:
+                assets.append({"kind": "photo", "url": image, "label": "original Facebook photo"})
+    walk((post.get("attachments") or {}).get("data", []))
+    return assets, incomplete
+
+
 def _facebook_graph_candidates() -> list[dict]:
     token = os.environ.get("SAMUI_NEWS_FACEBOOK_TOKEN", "").strip()
     source_ids = _split_env_list("SAMUI_NEWS_FACEBOOK_SOURCE_IDS")
@@ -483,7 +522,7 @@ def _facebook_graph_candidates() -> list[dict]:
                 timeout=20,
                 params={
                     "access_token": token,
-                    "fields": "message,permalink_url,created_time,from",
+                    "fields": "message,permalink_url,created_time,from,attachments{type,media,subattachments{type,media}}",
                     "limit": 25,
                 },
             )
@@ -506,6 +545,7 @@ def _facebook_graph_candidates() -> list[dict]:
                 first_line = next(
                     (x.strip() for x in text.splitlines() if x.strip()), text
                 )
+                media_assets, media_incomplete = _facebook_media(post)
                 items.append(
                     {
                         "title": first_line[:220],
@@ -514,6 +554,9 @@ def _facebook_graph_candidates() -> list[dict]:
                         "source_name": source,
                         "source_url": permalink,
                         "source_kind": "facebook",
+                        "media_assets": media_assets,
+                        "media_incomplete": media_incomplete,
+                        "media_scanned": "attachments" in post,
                         "text": text[:1200],
                     }
                 )
@@ -559,7 +602,7 @@ def _facebook_public_candidates() -> list[dict]:
                 direct = link if "facebook.com/" in urllib.parse.urlparse(link).netloc + urllib.parse.urlparse(link).path else ""
                 if not direct and "facebook.com" in publisher_url:
                     direct = publisher_url
-                if not direct or not urllib.parse.urlparse(direct).hostname in (
+                if not direct or not urllib.parse.urlparse(direct).path.strip("/") or not urllib.parse.urlparse(direct).hostname in (
                     "facebook.com", "www.facebook.com", "m.facebook.com"
                 ):
                     continue
@@ -577,6 +620,30 @@ def _facebook_public_candidates() -> list[dict]:
         except Exception as exc:
             log.warning("Facebook public index unavailable for query %s: %s", query, exc)
     return items[:30]
+
+
+def _attach_media_alternatives(items):
+    def headline(item):
+        title = str(item.get("title") or "").strip()
+        source = str(item.get("source_name") or "").strip()
+        if source and title.endswith(" - " + source):
+            title = title[:-(len(source) + 3)]
+        return re.sub(r"\s+", " ", title).strip().casefold()
+
+    groups = {}
+    for item in items:
+        key = headline(item)
+        if len(key) >= 35:
+            groups.setdefault(key, []).append(item)
+    for group in groups.values():
+        for item in group:
+            item["media_alternatives"] = [
+                {k: v for k, v in other.items() if k != "media_alternatives"}
+                for other in group
+                if other.get("url") != item.get("url")
+                and other.get("source_name") != item.get("source_name")
+                and event_dedup.is_fresh(other)
+            ][:2]
 
 
 def _dedupe_candidate_list(items: list[dict]) -> list[dict]:
@@ -759,7 +826,7 @@ def _compose_factory(news):
         )
         prompt = f"""Ты — редактор русскоязычного Telegram-канала Samui News. Сейчас {slot} по местному времени.
 География канала: Ко Самуи, Ко Панган, Ко Тао и провинция Сураттхани.
-Выбери 1–3 действительно важных и разных события. Не выдумывай факты.
+Освети только переданное событие. Не выдумывай факты.
 Кандидаты с verdict=update можно публиковать как продолжение старой темы ТОЛЬКО через новые факты из поля facts;
 не пересказывай старую историю заново. Если это update, прямо обозначь «Обновление».
 Сообщения из Telegram/Facebook — сигнальные источники: не превращай предположение автора группы в подтверждённый факт.
@@ -854,7 +921,9 @@ def apply(news, mt, catalog):
         if recent:
             _RECENT_CHANNEL_POSTS = recent
         _LAST_TG_SOURCES = sources
-        combined = _dedupe_candidate_list(google + telegram + facebook)
+        all_candidates = google + telegram + facebook
+        _attach_media_alternatives(all_candidates)
+        combined = _dedupe_candidate_list(all_candidates)
         recent_keys = set()
         for recent_text in _RECENT_CHANNEL_POSTS:
             marker = re.search(r"message_date=([^\n\]]+)", recent_text)
