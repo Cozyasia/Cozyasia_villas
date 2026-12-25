@@ -249,7 +249,8 @@ def _history_state_factory(news, history_days: int = 14):
                         elif value.startswith(("http://", "https://")):
                             used_urls.add(value)
         except Exception:
-            log.exception("Could not build extended Samui News history state")
+            log.exception("Could not build extended Samui News history state; skipping scan")
+            raise
         return {
             "posts": posts,
             "stories": stories,
@@ -264,7 +265,7 @@ def _history_state_factory(news, history_days: int = 14):
 
 
 def _record_rejection(state, item, reason):
-    """Append a machine-readable rejection to the existing state worksheet."""
+    """Queue a machine-readable rejection; flush once per scan."""
     catalog = state.get("_catalog")
     if catalog is None:
         return
@@ -282,13 +283,32 @@ def _record_rejection(state, item, reason):
                 "event_signature:" + signature if signature else "",
             ) if x
         )
-        import samui_news_automation as news_module
-        news_module._worksheet(catalog).append_row(
-            [marker, "rejected", reason[:120], "", payload[:4000], stamp],
-            value_input_option="RAW",
+        state.setdefault("_rejection_rows", []).append(
+            [marker, "rejected", reason[:120], "", payload[:4000], stamp]
         )
     except Exception:
         log.exception("Could not record Samui News rejection: %s", reason)
+
+
+def _flush_rejections(news, state):
+    rows = state.pop("_rejection_rows", [])
+    if not rows or state.get("_catalog") is None:
+        return
+    try:
+        news._worksheet(state["_catalog"]).append_rows(rows, value_input_option="RAW")
+        log.info("Samui News rejection audit batch saved: %s", len(rows))
+    except Exception:
+        log.exception("Samui News rejection audit batch unavailable")
+
+
+def _safe_publication_gate(news, items, state, now, max_posts, min_gap):
+    state["_rejection_rows"] = []
+    try:
+        return _should_publish_enhanced(
+            items, state, now, max_posts=max_posts, min_gap_seconds=min_gap
+        )
+    finally:
+        _flush_rejections(news, state)
 
 
 def _google_candidates() -> list[dict]:
@@ -902,8 +922,8 @@ def apply(news, mt, catalog):
     news.MIN_POST_GAP_SECONDS = min_gap
     news.SCAN_HOURS = range(0, 24)
     news._daily_state = _history_state_factory(news, history_days=history_days)
-    news._should_publish = lambda items, state, now: _should_publish_enhanced(
-        items, state, now, max_posts=max_posts, min_gap_seconds=min_gap
+    news._should_publish = lambda items, state, now: _safe_publication_gate(
+        news, items, state, now, max_posts, min_gap
     )
     news._compose = _compose_factory(news)
 
