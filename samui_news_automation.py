@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """Event-driven Samui News posts and Telegram channel stories via MTProto.
 
-Publication invariant: every channel news post must carry an image. The publisher
-prefers a relevant article preview image (Open Graph/Twitter metadata). If no safe,
-usable source image is available, it creates a branded Samui News card from the
-lead story instead of publishing a text-only post.
+Publication invariant: every channel news post carries event media or a branded
+card only after source media discovery completes without suitable attachments.
+Known unavailable media defers publication; failed uploads never trigger a card.
 """
 from __future__ import annotations
 
@@ -26,6 +25,7 @@ from html.parser import HTMLParser
 import requests
 
 import mtproto_user_client
+import samui_news_media
 
 log = logging.getLogger("samui-news")
 CHANNEL = os.environ.get("SAMUI_NEWS_CHANNEL", "samui_news_ru").strip().lstrip("@")
@@ -298,7 +298,7 @@ def _compose(items, slot):
         for i, x in enumerate(items)
     )
     prompt = f"""Ты — редактор русскоязычного Telegram-канала Samui News. Сейчас {slot} по Самуи.
-Из списка выбери 2–3 действительно важные и разные новости про Ко Самуи. Не выдумывай факты.
+Освети только переданное событие про Ко Самуи. Не выдумывай факты.
 Если заголовок не подтверждает деталь, не утверждай её. Юридические, визовые и миграционные сведения
 подавай осторожно: укажи, что перед действиями нужно сверить официальный первоисточник.
 
@@ -606,72 +606,80 @@ def _post_image(items, post):
     return _fallback_post_image(title, subtitle), "branded_fallback"
 
 
-async def _send_post_with_required_image(client, channel, post, items, slot):
-    """Publish a channel post without any text-only fallback path."""
-    image, image_kind = await asyncio.to_thread(_post_image, items, post)
-    try:
-        msg = await client.send_file(
-            channel,
-            image,
-            caption=post,
-            parse_mode="html",
-            force_document=False,
-        )
-        return msg, image_kind
-    except Exception:
-        # A publisher image can be rejected despite successful local decoding. Retry
-        # once with our own deterministic JPEG. Never degrade to a bare send_message.
-        if image_kind == "source":
-            log.exception("Samui News source-image send failed; retrying branded image")
-            title, subtitle = _story_copy(post)
-            fallback = _fallback_post_image(title, subtitle)
-            msg = await client.send_file(
-                channel,
-                fallback,
-                caption=post,
-                parse_mode="html",
-                force_document=False,
-            )
-            return msg, "branded_fallback_after_send_error"
-        raise
+async def _send_post_with_required_image(client, channel, post, items, slot, prepared=None):
+    """Send verified event media; never replace a failed source upload with a card."""
+    files, source = prepared if prepared is not None else await samui_news_media.collect(client, items[0])
+    if not files:
+        title, subtitle = _story_copy(post)
+        files = [_fallback_post_image(title, subtitle)]
+        kind = "branded_fallback"
+    else:
+        kind = "source_video" if any(f.name.endswith(".mp4") for f in files) else "source_photo"
+        # Credit the source that actually provided the media, even when it is
+        # an alternative report of the same event.
+        post += '\nФото/видео: <a href="' + html.escape(source, quote=True) + '">источник</a>'
+        if len(_plain(post).encode("utf-16-le")) // 2 > 1024:
+            raise RuntimeError("Caption exceeds Telegram media caption limit")
+    payload = files[0] if len(files) == 1 else files
+    sent = await client.send_file(
+        channel, payload, caption=post, parse_mode="html",
+        force_document=False, supports_streaming=True,
+    )
+    return (sent[0] if isinstance(sent, list) else sent), kind
 
 
 async def _publish(catalog, slot, items, state):
-    post = await asyncio.to_thread(_compose, items, slot)
-    urls = [x["url"] for x in items[:8] if x.get("url")]
-    # Persist event identity alongside source URLs in the existing state sheet.
-    # The metadata is parsed separately and never treated as a source URL.
-    for item in items[:8]:
-        if item.get("event_key"):
-            urls.append("event_key:" + str(item["event_key"]))
-        if item.get("event_signature"):
-            urls.append("event_signature:" + str(item["event_signature"])[:500])
-        if item.get("source_name"):
-            urls.append("source_name:" + str(item["source_name"])[:180])
-        if item.get("published"):
-            urls.append("source_published:" + str(item["published"])[:80])
-        if item.get("event_date"):
-            urls.append("event_date:" + str(item["event_date"])[:80])
-        if item.get("category"):
-            urls.append("category:" + str(item["category"])[:80])
-        if item.get("verification_status"):
-            urls.append("verification_status:" + str(item["verification_status"])[:80])
     client = await mtproto_user_client._new_client(catalog)
     if not client:
         raise RuntimeError("MTProto session is not authorized")
     try:
         channel = await client.get_entity(CHANNEL)
+        # One event per post ensures every attached image/video refers to the
+        # caption; don't record unselected digest candidates as published.
+        prepared = None
+        for candidate in items[:5]:
+            try:
+                prepared = await samui_news_media.collect(client, candidate, state.get("media_hashes", ()))
+                items = [candidate]
+                break
+            except samui_news_media.MediaUnavailable:
+                log.info("Samui News candidate deferred for media: %s", str(candidate.get("title", ""))[:120])
+        if prepared is None:
+            log.info("Samui News no media-verified candidates for slot=%s", slot)
+            return
+        post = await asyncio.to_thread(_compose, items, slot)
+        urls = [x["url"] for x in items[:8] if x.get("url")]
+        # Persist event identity alongside source URLs in the existing state sheet.
+        # The metadata is parsed separately and never treated as a source URL.
+        for item in items[:8]:
+            if item.get("event_key"):
+                urls.append("event_key:" + str(item["event_key"]))
+            if item.get("event_signature"):
+                urls.append("event_signature:" + str(item["event_signature"])[:500])
+            if item.get("source_name"):
+                urls.append("source_name:" + str(item["source_name"])[:180])
+            if item.get("published"):
+                urls.append("source_published:" + str(item["published"])[:80])
+            if item.get("event_date"):
+                urls.append("event_date:" + str(item["event_date"])[:80])
+            if item.get("category"):
+                urls.append("category:" + str(item["category"])[:80])
+            if item.get("verification_status"):
+                urls.append("verification_status:" + str(item["verification_status"])[:80])
+        if prepared[0] and prepared[1] and prepared[1] not in urls:
+            urls.append(prepared[1])
+        urls.extend("media_hash:" + hashlib.sha256(f.getvalue()).hexdigest() for f in prepared[0])
         message_id = ""
         if not await asyncio.to_thread(_completed, catalog, slot, "post"):
             msg, image_kind = await _send_post_with_required_image(
-                client, channel, post, items, slot
+                client, channel, post, items, slot, prepared=prepared
             )
             message_id = msg.id
             await asyncio.to_thread(
                 _mark, catalog, slot, "post", post, message_id, urls
             )
             log.info(
-                "Samui News post published with image: slot=%s mid=%s image=%s",
+                "Samui News post published with media: slot=%s mid=%s media=%s",
                 slot,
                 message_id,
                 image_kind,
