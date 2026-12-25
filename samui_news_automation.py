@@ -97,10 +97,11 @@ class _ImageMetaParser(HTMLParser):
 
 
 def _worksheet(catalog):
+    from gspread.exceptions import WorksheetNotFound
     sh = catalog._client().open_by_key(catalog.SHEET_ID)
     try:
         return sh.worksheet(STATE_SHEET)
-    except Exception:
+    except WorksheetNotFound:
         ws = sh.add_worksheet(title=STATE_SHEET, rows=1000, cols=6)
         ws.append_row(
             ["slot", "kind", "content_hash", "message_id", "source_urls", "created_at"],
@@ -116,8 +117,8 @@ def _completed(catalog, slot, kind):
             for r in _worksheet(catalog).get_all_values()[1:]
         )
     except Exception:
-        log.exception("Could not read Samui News state")
-        return False
+        log.exception("Could not read Samui News state; refusing to publish without deduplication")
+        raise
 
 
 def _daily_state(catalog, day):
