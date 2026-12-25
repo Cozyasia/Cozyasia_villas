@@ -1,0 +1,176 @@
+"""Offline behavior checks: no Telegram, OpenAI or real news requests."""
+import asyncio
+import base64
+import hashlib
+import io
+import sys
+import types
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, Mock, patch
+
+from PIL import Image
+
+# Stand-in only for the existing external authentication boundary.
+sys.modules.setdefault("mtproto_user_client", types.SimpleNamespace(_new_client=AsyncMock()))
+import samui_news_automation as publisher
+import samui_news_media as media
+import samui_news_source_patch as sources
+
+
+def photo_bytes(color="red"):
+    out = io.BytesIO()
+    Image.new("RGB", (800, 600), color).save(out, "JPEG")
+    return out.getvalue()
+
+
+def mp4_bytes():
+    return b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42\x00\x00\x00\x09moovx\x00\x00\x00\x09mdatx"
+
+
+class ExtractionTests(unittest.TestCase):
+    def test_article_media_only(self):
+        raw = b'<meta property="og:type" content="article"><meta property="og:image" content="/logo.png"><img src="/outside.jpg"><article><img data-src="/event.jpg"><video><source src="/event.mp4"></video><figure><img src="/event2.jpg"></figure></article>'
+        with patch.object(media, "fetch", return_value=(raw, "text/html", "https://example.org/news/42")):
+            result = media.scan_page({"url": "https://example.org/news/42"})
+        self.assertEqual([(a.kind, a.url) for a in result.assets], [
+            ("photo", "https://example.org/event.jpg"),
+            ("video", "https://example.org/event.mp4"),
+            ("photo", "https://example.org/event2.jpg")])
+        self.assertTrue(result.complete)
+
+    def test_jsonld_video_and_photo(self):
+        raw = b'<script type="application/ld+json">{"@type":"NewsArticle","image":{"url":"/one.jpg"},"video":{"@type":"VideoObject","contentUrl":"/clip.mp4"}}</script>'
+        with patch.object(media, "fetch", return_value=(raw, "text/html", "https://example.org/article")):
+            result = media.scan_page({"url": "https://example.org/article"})
+        self.assertEqual({a.kind for a in result.assets}, {"photo", "video"})
+
+    def test_login_page_not_empty_news(self):
+        with patch.object(media, "fetch", return_value=(b'<meta property="og:image" content="/logo.jpg">', "text/html", "https://example.org/login")):
+            with self.assertRaises(media.MediaUnavailable):
+                media.scan_page({"url": "https://example.org/news"})
+
+    def test_google_resolve_legacy_link(self):
+        token = base64.urlsafe_b64encode(b'https://example.org/news/42').decode().rstrip("=")
+        result = media._resolve_google("https://news.google.com/rss/articles/" + token, "https://example.org")
+        self.assertEqual(result, "https://example.org/news/42")
+
+    def test_google_resolve_public_protocol(self):
+        article = b'<c-wiz data-n-a-sg="signature" data-n-a-ts="123456"></c-wiz>'
+        response = b')]}\'\n\n[["wrb.fr","Fbv4je","[\\"garturlres\\",\\"https://example.org/article/42\\"]"]]'
+        with patch.object(media, "fetch", side_effect=[(article, "text/html", "https://news.google.com/rss/articles/ABCDEFG"), (response, "application/json", "https://news.google.com")]) as request:
+            self.assertEqual(media._resolve_google("https://news.google.com/rss/articles/ABCDEFG", "https://example.org"), "https://example.org/article/42")
+            self.assertEqual(request.call_args.kwargs["method"], "POST")
+
+    def test_facebook_nested_attachments_and_missing_video(self):
+        assets, incomplete = sources._facebook_media({"attachments": {"data": [{"subattachments": {"data": [
+            {"type": "photo", "media": {"image": {"src": "https://example.org/a.jpg"}}},
+            {"type": "video_inline", "media": {"source": "https://example.org/b.mp4"}},
+            {"type": "video_inline", "media": {"image": {"src": "https://example.org/poster.jpg"}}}
+        ]}}]}})
+        self.assertEqual([x["kind"] for x in assets], ["photo", "video"])
+        self.assertTrue(incomplete)
+
+    def test_private_address_blocked(self):
+        self.assertFalse(media.public_url("http://127.0.0.1/a"))
+        self.assertFalse(media.public_url("http://169.254.169.254/a"))
+        self.assertFalse(media.public_url("file:///etc/passwd"))
+
+    def test_video_priority_album_and_relevance(self):
+        scan = media.Scan([media.Asset("photo", "https://example.org/photo"), media.Asset("video", "https://example.org/video"), media.Asset("photo", "https://example.org/unrelated")], True, "https://example.org/news")
+        def fetch(url, *_args):
+            if url.endswith("/video"):
+                return mp4_bytes(), "video/mp4", url
+            return photo_bytes("red" if url.endswith("photo") else "green"), "image/jpeg", url
+        with patch.object(media, "scan_page", return_value=scan), patch.object(media, "fetch", side_effect=fetch), patch.object(media, "_verify_photo", side_effect=[True, False]):
+            result, _ = media._http_media({})
+        self.assertEqual([x.name for x in result], ["samui-news-video.mp4", "samui-news-photo.jpg"])
+
+    def test_unavailable_known_video_defers_even_if_photo_exists(self):
+        scan = media.Scan([media.Asset("video", "https://example.org/video"), media.Asset("photo", "https://example.org/photo")], True, "https://example.org/news")
+        with patch.object(media, "scan_page", return_value=scan), patch.object(media, "fetch", side_effect=[OSError(), (photo_bytes(), "image/jpeg", "https://example.org/photo")]), patch.object(media, "_verify_photo", return_value=True):
+            with self.assertRaises(media.MediaUnavailable):
+                media._http_media({})
+
+    def test_same_headline_alternatives_only(self):
+        now = datetime.now(timezone.utc).isoformat()
+        title = "Samui officials reopen ferry route after storm"
+        a = {"title": title + " - A", "source_name": "A", "published": now, "url": "https://a.org/1"}
+        b = {"title": title + " - B", "source_name": "B", "published": now, "url": "https://b.org/1"}
+        c = {"title": "Samui officials announce another storm warning", "source_name": "C", "published": now, "url": "https://c.org/1"}
+        sources._attach_media_alternatives([a, b, c])
+        self.assertEqual([x["url"] for x in a["media_alternatives"]], [b["url"]])
+        self.assertEqual(c.get("media_alternatives", []), [])
+
+
+class PublishingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_publish_skips_unavailable_event_and_records_only_selected(self):
+        client = types.SimpleNamespace(get_entity=AsyncMock(return_value="channel"), send_file=AsyncMock(return_value=types.SimpleNamespace(id=42)), disconnect=AsyncMock())
+        a = {"title": "first", "url": "https://a.org/news", "event_key": "first"}
+        b = {"title": "second", "url": "https://b.org/news", "event_key": "second"}
+        prepared = ([media.photo(photo_bytes())], b["url"])
+        with patch.object(publisher.mtproto_user_client, "_new_client", AsyncMock(return_value=client)), patch.object(media, "collect", AsyncMock(side_effect=[media.MediaUnavailable("later"), prepared])), patch.object(publisher, "_compose", return_value="Новость") as compose, patch.object(publisher, "_completed", return_value=False), patch.object(publisher, "_mark") as mark:
+            await publisher._publish(None, "slot", [a, b], {"stories": publisher.MAX_STORIES_PER_DAY})
+        compose.assert_called_once_with([b], "slot")
+        self.assertIn("event_key:second", mark.call_args.args[-1])
+        self.assertNotIn("event_key:first", mark.call_args.args[-1])
+        self.assertIn(b["url"], mark.call_args.args[-1])
+        client.disconnect.assert_awaited_once()
+
+    async def test_source_video_and_photo_sent_as_album(self):
+        client = types.SimpleNamespace(send_file=AsyncMock(return_value=[types.SimpleNamespace(id=42), types.SimpleNamespace(id=43)]))
+        prepared = ([media.video(mp4_bytes()), media.photo(photo_bytes())], "https://example.org/actual")
+        msg, kind = await publisher._send_post_with_required_image(client, "channel", "Новость", [{}], "slot", prepared=prepared)
+        self.assertEqual((msg.id, kind), (42, "source_video"))
+        self.assertEqual(len(client.send_file.call_args.args[1]), 2)
+        self.assertIn("https://example.org/actual", client.send_file.call_args.kwargs["caption"])
+
+    async def test_source_send_error_does_not_send_branded_replacement(self):
+        client = types.SimpleNamespace(send_file=AsyncMock(side_effect=RuntimeError("Telegram rejects")))
+        with patch.object(publisher, "_fallback_post_image") as fallback:
+            with self.assertRaises(RuntimeError):
+                await publisher._send_post_with_required_image(client, "channel", "Новость", [{}], "slot", prepared=([media.photo(photo_bytes())], "https://example.org/news"))
+            fallback.assert_not_called()
+        self.assertEqual(client.send_file.await_count, 1)
+
+    async def test_confirmed_empty_uses_card(self):
+        client = types.SimpleNamespace(send_file=AsyncMock(return_value=types.SimpleNamespace(id=1)))
+        with patch.object(publisher, "_fallback_post_image", return_value=media.photo(photo_bytes())) as fallback:
+            _, kind = await publisher._send_post_with_required_image(client, "channel", "Новость", [{}], "slot", prepared=([], "https://example.org/news"))
+        self.assertEqual(kind, "branded_fallback")
+        fallback.assert_called_once()
+
+    async def test_unresolved_source_no_card(self):
+        with patch.object(media, "_http_media", side_effect=media.MediaUnavailable("unresolved")):
+            with self.assertRaises(media.MediaUnavailable):
+                await media.collect(None, {"url": "https://example.org/news"})
+
+    async def test_alternative_when_primary_empty(self):
+        f = media.photo(photo_bytes())
+        with patch.object(media, "_http_media", side_effect=[([], "https://a.org/story"), ([f], "https://b.org/story")]):
+            files, page = await media.collect(None, {"media_alternatives": [{}]})
+        self.assertEqual((files, page), ([f], "https://b.org/story"))
+
+    async def test_known_repeated_photo_not_published(self):
+        f = media.photo(photo_bytes())
+        with patch.object(media, "_http_media", return_value=([f], "https://a.org/story")):
+            with self.assertRaises(media.MediaUnavailable):
+                await media.collect(None, {}, {hashlib.sha256(f.getvalue()).hexdigest()})
+
+    async def test_telegram_attachment_retrieved(self):
+        msg = types.SimpleNamespace(video=True, photo=None, noforwards=False, grouped_id=None, file=types.SimpleNamespace(size=100))
+        client = types.SimpleNamespace(get_entity=AsyncMock(return_value=types.SimpleNamespace(noforwards=False)),
+            get_messages=AsyncMock(return_value=msg), download_media=AsyncMock(return_value=mp4_bytes()))
+        files, source = await media._telegram_media(client, {"url": "https://t.me/news_source/123"})
+        self.assertEqual([x.name for x in files], ["samui-news-video.mp4"])
+        self.assertEqual(source, "https://t.me/news_source/123")
+
+    async def test_protected_telegram_source_not_downloaded(self):
+        client = types.SimpleNamespace(get_entity=AsyncMock(return_value=types.SimpleNamespace(noforwards=True)), download_media=AsyncMock())
+        with self.assertRaises(media.MediaUnavailable):
+            await media._telegram_media(client, {"url": "https://t.me/news_source/123"})
+        client.download_media.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()
