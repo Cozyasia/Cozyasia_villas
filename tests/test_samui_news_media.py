@@ -103,6 +103,24 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(c.get("media_alternatives", []), [])
 
 
+class QuotaTests(unittest.TestCase):
+    def test_rejections_batched_in_one_write(self):
+        state = {"_catalog": object()}
+        for i in range(10):
+            sources._record_rejection(state, {"url": str(i)}, "duplicate")
+        ws = Mock()
+        news = types.SimpleNamespace(_worksheet=Mock(return_value=ws))
+        sources._flush_rejections(news, state)
+        news._worksheet.assert_called_once()
+        ws.append_rows.assert_called_once()
+        self.assertEqual(len(ws.append_rows.call_args.args[0]), 10)
+
+    def test_history_read_failure_defer_scan(self):
+        news = types.SimpleNamespace(_worksheet=Mock(side_effect=RuntimeError("quota")))
+        with self.assertRaises(RuntimeError):
+            sources._history_state_factory(news)(object(), "2026-12-25")
+
+
 class PublishingTests(unittest.IsolatedAsyncioTestCase):
     async def test_publish_skips_unavailable_event_and_records_only_selected(self):
         client = types.SimpleNamespace(get_entity=AsyncMock(return_value="channel"), send_file=AsyncMock(return_value=types.SimpleNamespace(id=42)), disconnect=AsyncMock())
