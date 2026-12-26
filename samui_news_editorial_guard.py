@@ -192,6 +192,63 @@ def _schedule_retractions(mt, catalog, channel: str):
     threading.Thread(target=worker, name="samui-news-retract", daemon=True).start()
 
 
+async def _repair_paris_post(client, channel, unparse):
+    """Repair only the reported post. Preserve the caption, links and original photo."""
+    from samui_news_publication_policy import normalize_names
+    from samui_news_media import photo, _photo_signature, _same_photo
+    if str(channel).lstrip("@").lower() != "samui_news_ru":
+        return
+    entity = await client.get_entity(channel)
+    target = await client.get_messages(entity, ids=299)
+    if not target:
+        return
+    group = getattr(target, "grouped_id", None)
+    if group:
+        neighbors = await client.get_messages(entity, ids=list(range(295, 304)))
+        members = [m for m in neighbors if m and m.grouped_id == group]
+    else:
+        members = [target]
+    caption = next((m for m in members if re.search(r"(?:Париж|Парис|Перис|Пэрис)\s+Хилтон", getattr(m, "raw_text", "") or "", re.I)), None)
+    if not caption:
+        return
+    original = unparse(caption.raw_text, caption.entities or [])
+    corrected = normalize_names(original)
+    if corrected != original:
+        await client.edit_message(entity, caption.id, corrected, parse_mode="html")
+        log.info("Samui News Paris Hilton caption corrected mid=%s", caption.id)
+    if len(members) != 2 or not all(getattr(m, "photo", None) for m in members):
+        return
+    duplicate = next(m for m in members if m.id != caption.id)
+    if getattr(duplicate, "raw_text", ""):
+        return
+    a = photo(await client.download_media(caption, file=bytes))
+    b = photo(await client.download_media(duplicate, file=bytes))
+    if a and b and _same_photo(_photo_signature(a), _photo_signature(b)):
+        # Keep the caption-bearing message. Only delete the verified duplicate.
+        await client.delete_messages(entity, [duplicate.id], revoke=True)
+        log.info("Samui News Paris Hilton duplicate photo removed mid=%s kept=%s", duplicate.id, caption.id)
+    else:
+        log.info("Samui News Paris Hilton duplicate removal deferred: image comparison uncertain")
+
+
+def _schedule_paris_repair(mt, catalog, channel):
+    async def repair():
+        from telethon.extensions.html import unparse
+        client = await mt._new_client(catalog)
+        if client:
+            try:
+                await _repair_paris_post(client, channel, unparse)
+            finally:
+                await client.disconnect()
+    def worker():
+        time.sleep(8)
+        try:
+            asyncio.run(repair())
+        except Exception:
+            log.exception("Samui News Paris Hilton post repair failed")
+    threading.Thread(target=worker, name="samui-news-paris-repair", daemon=True).start()
+
+
 def apply(news, source_patch, mt, catalog):
     """Install strict editorial filtering after the regional source patch."""
     if getattr(news, "_EDITORIAL_GUARD_V1", False):
@@ -221,5 +278,6 @@ def apply(news, source_patch, mt, catalog):
     news._fetch_candidates = strict_fetch
     news._compose = strict_compose
     _schedule_retractions(mt, catalog, news.CHANNEL)
+    _schedule_paris_repair(mt, catalog, news.CHANNEL)
     log.info("Samui News strict editorial guard enabled: classifieds/rentals/sales/promotions blocked")
 
