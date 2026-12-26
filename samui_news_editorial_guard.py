@@ -90,6 +90,22 @@ _SIGNIFICANT_PLACE_RE = re.compile(
 )
 
 
+# Local visits, appearances, cultural projects and events may include celebrities.
+# An unrelated relationship story must not qualify just because an island is mentioned.
+_LOCAL_RE = re.compile(r"สมุย|สุราษฎร์ธานี|พะงัน|เกาะเต่า|samui|surat\s*thani|phangan|koh\s*tao|самуи|сурат\w*тани|панган|ко\s*тао", re.I)
+_LOCAL_VISIT_RE = re.compile(r"ทริป|เดินทาง|เที่ยว|เยือน|พักผ่อน|ร่วมงาน|ถ่ายทำ|คอนเสิร์ต|จัดงาน|visit|trip|vacation|travel|filming|concert|perform|arriv|приеха|прилет|посет|поезд|отдых|съ[её]м|концерт|выступ|фестивал", re.I)
+_CELEBRITY_RE = re.compile(r"ดารา|นักแสดง|นักร้อง|นางเอก|พระเอก|คนดัง|celebrity|actor|actress|singer|star\b|знаменит|акт[её]р|актрис|пев[её]ц|певиц|артист|блогер|звезд", re.I)
+_GOSSIP_RE = re.compile(r"เลิก|หย่า|แฟนใหม่|นอกใจ|ความรัก|ดราม่า|breakup|divorce|cheat|affair|relationship|расстал|развод|измен[аи]|роман|личн\w* жизн|скандал", re.I)
+
+
+_INCIDENTAL_RE = re.compile(r"previously|formerly|used to|in the past|last year|ранее|когда-то|в прошлом|เคย|ก่อนหน้านี้", re.I)
+
+def _local_activity(text):
+    # The activity and the region must be close, not merely a location in a footer.
+    return any(abs(a.start() - b.start()) <= 100 and not _INCIDENTAL_RE.search(text[max(0, min(a.start(), b.start()) - 25):max(a.end(), b.end())])
+               for a in _LOCAL_RE.finditer(text) for b in _LOCAL_VISIT_RE.finditer(text))
+
+
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "")).strip()
 
@@ -116,12 +132,22 @@ def is_editorial_news_text(text: str, source_name: str = "") -> bool:
         return False
     if is_commercial_offer(text, source_name):
         return False
+    if _CELEBRITY_RE.search(text) or _GOSSIP_RE.search(text):
+        if _local_activity(text):
+            return True
+        if _GOSSIP_RE.search(text):
+            return False
     if _NEWS_EVENT_RE.search(text):
+        return True
+    if _local_activity(text):
         return True
     return bool(_OPENING_WORD_RE.search(text) and _SIGNIFICANT_PLACE_RE.search(text))
 
 
 def is_editorial_item(item: dict) -> bool:
+    title = _norm(item.get("title", ""))
+    if (_CELEBRITY_RE.search(title) or _GOSSIP_RE.search(title)) and _GOSSIP_RE.search(title) and not _local_activity(title) and not (_LOCAL_RE.search(title) and _NEWS_EVENT_RE.search(title)):
+        return False
     text = " ".join(
         x for x in (item.get("title", ""), item.get("text", "")) if x
     )
@@ -196,3 +222,4 @@ def apply(news, source_patch, mt, catalog):
     news._compose = strict_compose
     _schedule_retractions(mt, catalog, news.CHANNEL)
     log.info("Samui News strict editorial guard enabled: classifieds/rentals/sales/promotions blocked")
+
