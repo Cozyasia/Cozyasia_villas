@@ -16,6 +16,7 @@ sys.modules.setdefault("mtproto_user_client", types.SimpleNamespace(_new_client=
 import samui_news_automation as publisher
 import samui_news_media as media
 import samui_news_source_patch as sources
+import samui_news_editorial_guard as editorial
 
 
 def photo_bytes(color="red"):
@@ -61,6 +62,67 @@ class ExtractionTests(unittest.TestCase):
         with patch.object(media, "fetch", side_effect=[(article, "text/html", "https://news.google.com/rss/articles/ABCDEFG"), (response, "application/json", "https://news.google.com")]) as request:
             self.assertEqual(media._resolve_google("https://news.google.com/rss/articles/ABCDEFG", "https://example.org"), "https://example.org/article/42")
             self.assertEqual(request.call_args.kwargs["method"], "POST")
+
+    def test_lazy_content_and_excluded_related(self):
+        raw = b'<meta property="og:type" content="article"><div class="entry-content"><picture><source data-srcset="/large.jpg 1000w"><img data-original="/event.jpg"></picture><div class="related"><img src="/other.jpg"></div></div><img src="/outside.jpg">'
+        with patch.object(media, "fetch", return_value=(raw, "text/html", "https://example.org/news/42")):
+            result = media.scan_page({"url": "https://example.org/news/42"})
+        self.assertEqual({a.url for a in result.assets}, {"https://example.org/large.jpg", "https://example.org/event.jpg"})
+
+    def test_recover_exact_syndicated_article_after_google_error(self):
+        item = {"url":"https://news.google.com/rss/articles/token", "source_kind":"google_news",
+                "source_url":"https://example.org", "source_name":"Example",
+                "title":"Samui officials reopen ferry route after storm - Example",
+                "published":"Fri, 25 Dec 2026 10:00:00 GMT"}
+        wrong = b'<article><h1>Another Samui storm warning</h1><img src="/wrong.jpg"></article>'
+        right = b'<meta property="article:published_time" content="2026-12-25T10:00:00Z"><article><h1>Samui officials reopen ferry route after storm</h1><img src="/right.jpg"></article>'
+        with patch.object(media, "_resolve_google", side_effect=media.MediaUnavailable("HTTP 429")), patch.object(media, "_publisher_search", return_value=["https://example.org/wrong", "https://example.org/right"]), patch.object(media, "_web_search_urls") as web, patch.object(media, "fetch", side_effect=[(wrong,"text/html","https://example.org/wrong"),(right,"text/html","https://example.org/right")]):
+            scan = media.scan_page(item)
+        self.assertEqual([x.url for x in scan.assets], ["https://example.org/right.jpg"])
+        web.assert_not_called()
+
+    def test_recovered_old_article_rejected(self):
+        item = {"title":"Samui officials reopen ferry route after storm","published":"Fri, 25 Dec 2026 10:00:00 GMT"}
+        raw = b'<meta property="article:published_time" content="2025-12-25T10:00:00Z"><article><h1>Samui officials reopen ferry route after storm</h1></article>'
+        self.assertFalse(media._matches_article(item, media._parse(raw)))
+
+    def test_public_player_resolves_actual_video(self):
+        raw = b'<article><iframe src="/video/player/42"></iframe><img src="/event.jpg"></article>'
+        player = b'<video><source src="/event.mp4" type="video/mp4"></video>'
+        with patch.object(media,"fetch",side_effect=[(raw,"text/html","https://example.org/news/42"),(player,"text/html","https://example.org/video/player/42")]):
+            result = media.scan_page({"url":"https://example.org/news/42"})
+        self.assertTrue(result.complete)
+        self.assertIn("https://example.org/event.mp4", [a.url for a in result.assets if a.kind == "video"])
+
+    def test_protected_platform_player_deferred(self):
+        raw = b'<article><iframe src="https://www.youtube.com/embed/42"></iframe><img src="/event.jpg"></article>'
+        with patch.object(media,"fetch",return_value=(raw,"text/html","https://example.org/news/42")) as request:
+            result = media.scan_page({"url":"https://example.org/news/42"})
+        self.assertFalse(result.complete)
+        request.assert_called_once()
+
+    def test_celebrity_local_activity_and_unrelated_gossip(self):
+        for title in ("Famous actor visits Koh Samui for a film shoot", "Певица выступила на концерте на Самуи", "นักแสดงร่วมทริปเกาะสมุยพร้อมเปิดภาพ"):
+            self.assertTrue(editorial.is_editorial_item({"title":title}), title)
+        for title in ("Celebrity divorce announced, previously lived in Samui", "Celebrity divorce announced, previously visited Samui", "Актриса рассказала о разводе, ранее жила на Самуи", "ดาราหย่ากับแฟนใหม่ เคยอยู่สมุย"):
+            self.assertFalse(editorial.is_editorial_item({"title":title}), title)
+
+    def test_web_search_disabled_by_default(self):
+        import os
+        with patch.dict(os.environ, {"OPENAI_API_KEY":"test","SAMUI_NEWS_WEB_SEARCH":"0"}), patch.object(media.requests,"post") as post:
+            self.assertEqual(media._web_search_urls({"title":"Sample"}), [])
+        post.assert_not_called()
+
+    def test_web_search_only_real_citations_and_cached(self):
+        import os
+        item = {"title":"Unique Samui ferry event test search", "source_url":"https://test.invalid"}
+        response = Mock()
+        response.json.return_value = {"output":[{"content":[{"annotations":[{"type":"url_citation","url":"https://example.org/article"},{"type":"other","url":"https://example.org/no"}]}]}]}
+        with patch.dict(os.environ, {"OPENAI_API_KEY":"test","SAMUI_NEWS_WEB_SEARCH":"1"}), patch.object(media.requests,"post",return_value=response) as post, patch.object(media,"_SEARCH_CACHE",{}):
+            self.assertEqual(media._web_search_urls(item), ["https://example.org/article"])
+            self.assertEqual(media._web_search_urls(item), ["https://example.org/article"])
+            post.assert_called_once()
+            self.assertEqual(post.call_args.kwargs["json"]["max_tool_calls"],1)
 
     def test_facebook_nested_attachments_and_missing_video(self):
         assets, incomplete = sources._facebook_media({"attachments": {"data": [{"subattachments": {"data": [
@@ -169,6 +231,18 @@ class PublishingTests(unittest.IsolatedAsyncioTestCase):
             files, page = await media.collect(None, {"media_alternatives": [{}]})
         self.assertEqual((files, page), ([f], "https://b.org/story"))
 
+    async def test_verified_alternative_photo_after_primary_network_error(self):
+        f = media.photo(photo_bytes())
+        with patch.object(media, "_http_media", side_effect=[media.MediaUnavailable("HTTP 429"), ([f], "https://b.org/story")]):
+            files, page = await media.collect(None, {"media_alternatives":[{}]})
+        self.assertEqual((files,page),([f],"https://b.org/story"))
+
+    async def test_known_video_not_replaced_by_alternative_photo(self):
+        f = media.photo(photo_bytes())
+        with patch.object(media, "_http_media", side_effect=[media.VideoUnavailable("known video"), ([f], "https://b.org/story")]):
+            with self.assertRaises(media.MediaUnavailable):
+                await media.collect(None, {"media_alternatives":[{}]})
+
     async def test_known_repeated_photo_not_published(self):
         f = media.photo(photo_bytes())
         with patch.object(media, "_http_media", return_value=([f], "https://a.org/story")):
@@ -192,3 +266,4 @@ class PublishingTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
