@@ -1,3 +1,11 @@
+# -*- coding: utf-8 -*-
+"""Production wrapper preserving the historical Cozy Asia entrypoint.
+
+Ordinary starts disable the historical accidental one-shot publisher. Gated
+maintenance/publication jobs are explicit and isolated from normal startup.
+"""
+from __future__ import annotations
+
 # One-shot controlled publication for Cozy Asia saltwater 3BR villa.
 if __name__ == '__main__':
     import os as _os
@@ -6,13 +14,7 @@ if __name__ == '__main__':
         _saltwater.run_service_mode()
         raise SystemExit(0)
 
-# -*- coding: utf-8 -*-
-"""Production wrapper preserving the historical Cozy Asia entrypoint.
 
-Ordinary starts disable the historical accidental one-shot publisher. Gated
-maintenance/publication jobs are explicit and isolated from normal startup.
-"""
-from __future__ import annotations
 import os
 
 

@@ -7,7 +7,7 @@ import cozy_catalog, mtproto_user_client, publication_safety, channel_publicatio
 
 CHANNEL='arenda_vill_samui'
 ZIP_URL='https://raw.githubusercontent.com/Cozyasia/Cozyasia_villas/main/assets/saltwater_3br_20261226.zip'
-DRIVE_URL='https://drive.google.com/file/d/10d_IbqgXr5_HsCwesFQModrRnUUWu1TV/view?usp=drivesdk'
+DRIVE_URL='https://drive.google.com/drive/folders/1eqoMSQJm4ykM51lMdc-etJS5AHMSfwXd'
 MAP_URL='https://maps.app.goo.gl/scfcceKcECHEEHi68'
 LOG=logging.getLogger('publish-saltwater-3br')
 
