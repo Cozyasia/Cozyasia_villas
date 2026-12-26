@@ -9,7 +9,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 # Stand-in only for the existing external authentication boundary.
 sys.modules.setdefault("mtproto_user_client", types.SimpleNamespace(_new_client=AsyncMock()))
@@ -30,6 +30,19 @@ def mp4_bytes():
 
 
 class ExtractionTests(unittest.TestCase):
+    def test_name_normalization(self):
+        from samui_news_publication_policy import normalize_names
+        self.assertEqual(normalize_names("Париж Хилтон на Самуи #ПарижХилтон. Город Париж."), "Пэрис Хилтон на Самуи #ПэрисХилтон. Город Париж.")
+
+    def test_visual_duplicate_resized_reencoded(self):
+        im = Image.new("RGB", (800,600), "blue")
+        ImageDraw.Draw(im).rectangle((100, 100, 500, 300), fill="red")
+        a, b = io.BytesIO(), io.BytesIO()
+        im.save(a, "JPEG", quality=94)
+        im.resize((640,480)).save(b, "JPEG", quality=64)
+        files = [media.photo(a.getvalue()), media.photo(b.getvalue()), media.photo(photo_bytes("green"))]
+        self.assertEqual(len(media.unique_media(files)), 2)
+
     def test_article_media_only(self):
         raw = b'<meta property="og:type" content="article"><meta property="og:image" content="/logo.png"><img src="/outside.jpg"><article><img data-src="/event.jpg"><video><source src="/event.mp4"></video><figure><img src="/event2.jpg"></figure></article>'
         with patch.object(media, "fetch", return_value=(raw, "text/html", "https://example.org/news/42")):
@@ -184,6 +197,15 @@ class QuotaTests(unittest.TestCase):
 
 
 class PublishingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_existing_album_repair_only_duplicate(self):
+        caption = types.SimpleNamespace(id=299, grouped_id=12, raw_text="Париж Хилтон #ПарижХилтон", entities=[], photo=True)
+        dupe = types.SimpleNamespace(id=300, grouped_id=12, raw_text="", entities=[], photo=True)
+        unrelated = types.SimpleNamespace(id=301, grouped_id=13, raw_text="", entities=[], photo=True)
+        client = types.SimpleNamespace(get_entity=AsyncMock(return_value="channel"), get_messages=AsyncMock(side_effect=[caption,[caption,dupe,unrelated]]), download_media=AsyncMock(return_value=photo_bytes()), edit_message=AsyncMock(), delete_messages=AsyncMock())
+        await editorial._repair_paris_post(client, "samui_news_ru", lambda text, entities: text)
+        client.edit_message.assert_awaited_once_with("channel", 299, "Пэрис Хилтон #ПэрисХилтон", parse_mode="html")
+        client.delete_messages.assert_awaited_once_with("channel",[300],revoke=True)
+
     async def test_publish_skips_unavailable_event_and_records_only_selected(self):
         client = types.SimpleNamespace(get_entity=AsyncMock(return_value="channel"), send_file=AsyncMock(return_value=types.SimpleNamespace(id=42)), disconnect=AsyncMock())
         a = {"title": "first", "url": "https://a.org/news", "event_key": "first"}
