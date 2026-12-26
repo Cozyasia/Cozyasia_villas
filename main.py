@@ -1,3 +1,11 @@
+# One-shot controlled publication for Cozy Asia saltwater 3BR villa.
+if __name__ == '__main__':
+    import os as _os
+    if _os.getenv('PUBLISH_SALTWATER_3BR_20261226', '0') == '1':
+        import publish_saltwater_3br_20261226 as _saltwater
+        _saltwater.run_service_mode()
+        raise SystemExit(0)
+
 # -*- coding: utf-8 -*-
 """Production wrapper preserving the historical Cozy Asia entrypoint.
 
