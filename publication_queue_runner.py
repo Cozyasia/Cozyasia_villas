@@ -39,7 +39,7 @@ def _photo_paths(ids, directory):
             headers={"Authorization": "Bearer " + creds.token},
             timeout=90)
         response.raise_for_status()
-        path = Path(directory) / ("%02d.jpg" % i)
+        path = Path(directory) / ("%02d.mp4" % i if response.headers.get("Content-Type", "").lower().startswith("video/") or response.content[4:8] == b"ftyp" else "%02d.jpg" % i)
         path.write_bytes(response.content)
         if path.stat().st_size < 10000:
             raise RuntimeError("Invalid photo " + str(i))
@@ -67,10 +67,10 @@ async def _publish(lot, caption, ids, channel_name, replace=False):
             raise RuntimeError("Telegram album caption exceeds 1024 UTF-16 units")
         with tempfile.TemporaryDirectory(prefix="cozy-queue-") as directory:
             photos = await asyncio.to_thread(_photo_paths, ids, directory)
-            sent = await client.send_file(channel, photos, caption=text, formatting_entities=entities, link_preview=False)
+            sent = await client.send_file(channel, photos, caption=text, formatting_entities=entities, supports_streaming=True)
         messages = sent if isinstance(sent, list) else [sent]
         if len(messages) != 10:
-            raise RuntimeError("Expected 10 photos, got " + str(len(messages)))
+            raise RuntimeError("Expected 10 media items, got " + str(len(messages)))
         caption_msg = next((m for m in messages if getattr(m, "message", None)), messages[0])
         verify = await client.get_messages(channel, ids=caption_msg.id)
         if verify is None or not (publication_safety.lot_from_message(verify) == lot or re.search(r"(?i)(?:лот|lot)\s*[№#]?\s*" + re.escape(lot) + r"(?!\d)", getattr(verify, "message", "") or "")):
