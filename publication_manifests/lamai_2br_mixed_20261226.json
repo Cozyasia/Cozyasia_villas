@@ -1,0 +1,26 @@
+{
+  "channel": "@samuirental",
+  "status": "prepared_not_published",
+  "photos": [
+    "1gZldM4PHTZT68zfrbRCI3bbkThu2dpjp",
+    "1oJn-5znZlTVPzpWAGC8q5Wywa8NYYqex",
+    "1fLUAYq6HEhWG0Cq-zkj529yXPcRqcDvo",
+    "1BwP3jSAkBtipQcPVcaaCsBlGtbJKM9E_",
+    "1GqUWGnEBcgSfhvgyHmSu1SgWXDNcoTeK",
+    "1aomRMk0M-6sgUTax8_6zXTMcI5bxuxCZ",
+    "1V6tJ6mKJQRpfo7lfHtAE_unzTk99ahkX",
+    "1z62bCFuQF7iRbDxhmYGwabVCYRYnwXOY",
+    "1cVEy3Ejj6e_fXDLnqAj7DFFUUivK4kN9"
+  ],
+  "video": "1Du-E8-lxY31RSmScBkc1K45W0illEeXR",
+  "property": {
+    "area": "Lamai",
+    "bedrooms": 2,
+    "bathrooms": 2,
+    "rent_thb": 55000,
+    "commission_thb": 5000,
+    "electricity_thb_per_kwh": 7.5
+  },
+  "lot_id": null,
+  "notes": "Check channel-specific next lot and map before publishing. Video is last."
+}
