@@ -197,6 +197,20 @@ class QuotaTests(unittest.TestCase):
 
 
 class PublishingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_manual_weather_attaches_official_chart_and_records(self):
+        client = types.SimpleNamespace(get_entity=AsyncMock(return_value="channel"), get_messages=AsyncMock(return_value=[]), send_file=AsyncMock(return_value=types.SimpleNamespace(id=301)), disconnect=AsyncMock())
+        with patch.object(publisher, "datetime", Mock(now=Mock(return_value=datetime(2026,12,26,17,tzinfo=timezone.utc)))), patch.object(publisher, "_completed", return_value=False), patch.object(publisher, "_mark") as mark, patch.object(publisher.mtproto_user_client, "_new_client", AsyncMock(return_value=client)), patch.object(media,"fetch",return_value=(photo_bytes(),"image/jpeg",publisher._MANUAL_WEATHER_MAP)) as fetch:
+            await publisher._publish_manual_weather(None)
+        fetch.assert_called_once_with(publisher._MANUAL_WEATHER_MAP, media.MAX_IMAGE, publisher._MANUAL_WEATHER_PAGE)
+        client.send_file.assert_awaited_once()
+        self.assertIn("26–29 декабря",client.send_file.call_args.kwargs["caption"])
+        self.assertEqual(mark.call_args.args[4],301)
+
+    async def test_manual_weather_already_published_no_duplicate(self):
+        with patch.object(publisher, "datetime", Mock(now=Mock(return_value=datetime(2026,12,26,17,tzinfo=timezone.utc)))), patch.object(publisher, "_completed", return_value=True), patch.object(publisher.mtproto_user_client, "_new_client", AsyncMock()) as client:
+            await publisher._publish_manual_weather(None)
+        client.assert_not_awaited()
+
     async def test_existing_album_repair_only_duplicate(self):
         caption = types.SimpleNamespace(id=299, grouped_id=12, raw_text="Париж Хилтон #ПарижХилтон", entities=[], photo=True)
         dupe = types.SimpleNamespace(id=300, grouped_id=12, raw_text="", entities=[], photo=True)

@@ -729,6 +729,59 @@ async def _publish(catalog, slot, items, state):
         await client.disconnect()
 
 
+# One-off editorial publication requested on 2026-12-26. The source chart is
+# the TMD's actual 26 Dec synoptic map, not an illustrative/generated image.
+_MANUAL_WEATHER_SLOT = "2026-12-26-manual-tmd-warning"
+_MANUAL_WEATHER_TITLE = "Сиамский залив: предупреждение о сильных волнах"
+_MANUAL_WEATHER_PAGE = "https://tmd.go.th/weather/weatherthailand"
+_MANUAL_WEATHER_MARINE = "https://www.tmd.go.th/forecast/shipping"
+_MANUAL_WEATHER_MAP = "https://tmd.go.th/media/forecast/airmap/topchart_26_december_2026_00.jpg"
+_MANUAL_WEATHER_TEXT = (
+    "🌊 <b>" + _MANUAL_WEATHER_TITLE + "</b>\n\n"
+    "⚠️ <b>26–29 декабря.</b> Метеослужба Таиланда предупреждает об усилении муссона. "
+    "В Сиамском заливе ожидаются волны высотой 2–4 м, в районах гроз — более 4 м. "
+    "В провинции Сураттани местами возможны сильные дожди.\n\n"
+    "🚤 Маломерным судам в южной части залива рекомендовано оставаться у берега. "
+    "Перед морской поездкой на Самуи, Панган или Ко Тао уточняйте расписание у перевозчика.\n\n"
+    "🗺 <a href="" + _MANUAL_WEATHER_PAGE + "">Официальная карта и прогноз от 26 декабря</a> · "
+    "<a href="" + _MANUAL_WEATHER_MARINE + "">Морской прогноз TMD</a>\n\n"
+    "🌊 Самуи Новости — Самуи • Панган • Ко Тао • Сураттхани.\n"
+    "#Самуи #Панган #КоТао #погода #СиамскийЗалив"
+)
+
+
+async def _publish_manual_weather(catalog):
+    if CHANNEL != "samui_news_ru" or datetime.now(TZ).strftime("%Y-%m-%d") != "2026-12-26":
+        return
+    if await asyncio.to_thread(_completed, catalog, _MANUAL_WEATHER_SLOT, "post"):
+        return
+    client = await mtproto_user_client._new_client(catalog)
+    if not client:
+        raise RuntimeError("Manual news: MTProto session unavailable")
+    try:
+        channel = await client.get_entity(CHANNEL)
+        # Second idempotency check protects against a Telegram upload succeeding
+        # while the Sheets audit write fails. Do not send duplicate news.
+        recent = await client.get_messages(channel, limit=30)
+        previous = next((m for m in recent if _MANUAL_WEATHER_TITLE in (getattr(m, "raw_text", "") or "")), None)
+        if previous:
+            await asyncio.to_thread(_mark, catalog, _MANUAL_WEATHER_SLOT, "post", _MANUAL_WEATHER_TEXT, previous.id, [_MANUAL_WEATHER_PAGE, _MANUAL_WEATHER_MARINE, _MANUAL_WEATHER_MAP])
+            return
+        raw, content_type, _ = await asyncio.to_thread(samui_news_media.fetch, _MANUAL_WEATHER_MAP, samui_news_media.MAX_IMAGE, _MANUAL_WEATHER_PAGE)
+        image = samui_news_media.photo(raw) if content_type.startswith("image/") else None
+        if not image:
+            raise RuntimeError("Manual news: official chart unavailable; no post sent")
+        sent = await client.send_file(channel, image, caption=_MANUAL_WEATHER_TEXT, parse_mode="html", force_document=False)
+        log.info("Samui News manual weather post published mid=%s source=official_TMD_chart", sent.id)
+        urls = [_MANUAL_WEATHER_PAGE, _MANUAL_WEATHER_MARINE, _MANUAL_WEATHER_MAP,
+                "event_key:tmd-warning-2026-12-26-29",
+                "event_signature:2026-12-26 TMD warning strong waves Gulf of Thailand 26-29 December",
+                "media_hash:" + hashlib.sha256(image.getvalue()).hexdigest()]
+        await asyncio.to_thread(_mark, catalog, _MANUAL_WEATHER_SLOT, "post", _MANUAL_WEATHER_TEXT, sent.id, urls)
+    finally:
+        await client.disconnect()
+
+
 def ensure_started(catalog):
     global _STARTED
     with _LOCK:
@@ -737,6 +790,10 @@ def ensure_started(catalog):
         _STARTED = True
 
     def runner():
+        try:
+            asyncio.run(_publish_manual_weather(catalog))
+        except Exception:
+            log.exception("Samui News manual weather publication failed; regular scheduler continues")
         last_scan_hour = None
         while True:
             try:
