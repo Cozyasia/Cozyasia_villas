@@ -518,6 +518,45 @@ def photo(raw):
         return result
 
 
+def _photo_signature(file):
+    """Compare normalized image pixels, not JPEG bytes or file dimensions."""
+    with Image.open(io.BytesIO(file.getvalue())) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        aspect = im.width / im.height
+        pixels = im.resize((32, 32), Image.Resampling.LANCZOS).tobytes()
+        return aspect, pixels
+
+
+def _same_photo(a, b):
+    # A conservative visual threshold: preserve different shots of the same event.
+    if abs(a[0] / b[0] - 1) > .035:
+        return False
+    differences = [abs(x-y) for x,y in zip(a[1], b[1])]
+    return sum(differences) / len(differences) <= 7 and sum(d > 25 for d in differences) / len(differences) <= .045
+
+
+def visually_duplicate(file, signatures):
+    signature = _photo_signature(file)
+    return any(_same_photo(signature, previous) for previous in signatures), signature
+
+
+def unique_media(files):
+    result, hashes, signatures = [], set(), []
+    for file in files:
+        digest = hashlib.sha256(file.getvalue()).digest()
+        if digest in hashes:
+            continue
+        if not file.name.endswith(".mp4"):
+            duplicate, signature = visually_duplicate(file, signatures)
+            if duplicate:
+                log.info("Duplicate source photo skipped (visual match)")
+                continue
+            signatures.append(signature)
+        hashes.add(digest)
+        result.append(file)
+    return result
+
+
 def video(raw):
     # Telegram streamable MP4; HLS/player pages aren't video file attachments.
     if len(raw) < 16 or raw[4:8] != b"ftyp":
@@ -573,7 +612,7 @@ def _http_media(item):
                     not item.get("media_incomplete"), item["url"])
     else:
         scan = scan_page(item)
-    files, seen = [], set()
+    files, seen, signatures = [], set(), []
     video_expected = any(x.kind == "video" for x in scan.assets)
     failed = not scan.complete
     video_ok = False
@@ -595,6 +634,10 @@ def _http_media(item):
             if digest in seen:
                 continue
             if asset.kind == "photo":
+                duplicate, signature = visually_duplicate(file, signatures)
+                if duplicate:
+                    log.info("Duplicate source photo skipped (visual match)")
+                    continue
                 verdict = _verify_photo(file, item, asset.label)
                 if verdict is not True:
                     failed |= verdict is None
@@ -602,6 +645,8 @@ def _http_media(item):
             if sum(f.getbuffer().nbytes for f in files) + file.getbuffer().nbytes > MAX_ALBUM:
                 break
             seen.add(digest)
+            if asset.kind == "photo":
+                signatures.append(signature)
             files.append(file)
             video_ok |= asset.kind == "video"
         except Exception as exc:
@@ -630,7 +675,7 @@ async def _telegram_media(client, item):
     if getattr(message, "grouped_id", None):
         neighbors = await client.get_messages(entity, ids=list(range(max(1, mid - 9), mid + 10)))
         messages = sorted([m for m in neighbors if m and m.grouped_id == message.grouped_id], key=lambda m: m.id)
-    files = []
+    files, signatures = [], []
     for msg in sorted(messages, key=lambda m: not bool(getattr(m, "video", None)))[:MAX_FILES]:
         kind = "video" if getattr(msg, "video", None) else "photo" if getattr(msg, "photo", None) else ""
         if not kind:
@@ -648,6 +693,10 @@ async def _telegram_media(client, item):
         if not file:
             raise (VideoUnavailable if kind == "video" else MediaUnavailable)("Telegram media invalid")
         if kind == "photo":
+            duplicate, signature = visually_duplicate(file, signatures)
+            if duplicate:
+                log.info("Duplicate Telegram photo skipped (visual match)")
+                continue
             verdict = await asyncio.to_thread(_verify_photo, file, item, "original attached Telegram photo")
             if verdict is None:
                 raise MediaUnavailable("Telegram photo relevance unverified")
@@ -655,6 +704,8 @@ async def _telegram_media(client, item):
                 continue
         if sum(f.getbuffer().nbytes for f in files) + file.getbuffer().nbytes > MAX_ALBUM:
             break
+        if kind == "photo":
+            signatures.append(signature)
         files.append(file)
     return files, item["url"]
 
@@ -671,6 +722,7 @@ async def collect(client, item, used_hashes=()):
             else:
                 files, page = await asyncio.to_thread(_http_media, candidate)
             if files:
+                files = unique_media(files)
                 had_video = any(f.name.endswith(".mp4") for f in files)
                 files = [f for f in files if hashlib.sha256(f.getvalue()).hexdigest() not in used_hashes]
                 if had_video and not any(f.name.endswith(".mp4") for f in files):
