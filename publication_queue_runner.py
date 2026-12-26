@@ -41,6 +41,13 @@ def _photo_paths(ids, directory):
         response.raise_for_status()
         path = Path(directory) / ("%02d.mp4" % i if response.headers.get("Content-Type", "").lower().startswith("video/") or response.content[4:8] == b"ftyp" else "%02d.jpg" % i)
         path.write_bytes(response.content)
+        if path.suffix == ".jpg":
+            from PIL import Image, ImageOps
+            import io
+            with Image.open(io.BytesIO(response.content)) as im:
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                im.thumbnail((1920, 1920))
+                im.save(path, format="JPEG", quality=86, optimize=True)
         if path.stat().st_size < 10000:
             raise RuntimeError("Invalid photo " + str(i))
         result.append(str(path))
