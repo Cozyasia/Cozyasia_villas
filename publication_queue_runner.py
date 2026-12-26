@@ -80,6 +80,68 @@ async def _publish(lot, caption, ids, channel_name, replace=False):
     finally:
         await client.disconnect()
 
+
+async def _renumber(lot, caption, url, channel_name, expected_old):
+    """Edit a specific existing album caption in place, never send/delete media."""
+    from types import SimpleNamespace
+    from telethon.errors import MessageNotModifiedError
+    import channel_bot_routing as routing
+    match = re.fullmatch(r"https://t\.me/([A-Za-z0-9_]+)/(\d+)", url)
+    if not match or match[1].lower() != routing.normalize_channel(channel_name):
+        raise RuntimeError("Renumber requires an exact URL in the selected channel")
+    channel_name = routing.normalize_channel(channel_name)
+    if not lot.isdigit() or not expected_old.isdigit() or lot == expected_old:
+        raise RuntimeError("Renumber requires distinct numeric old and new lots")
+    mid = int(match[2])
+    text, entities = telethon_html.parse(caption)
+    text, entities, upgraded = mtproto_user_client.upgrade_text(text, entities, lot)
+    rent = routing.bot_url(channel_name, routing.rent_payload(channel_name, mid, lot))
+    search = routing.bot_url(channel_name, "search")
+
+    def validate(msg):
+        ents = getattr(msg, "entities", None) or []
+        if publication_safety.lot_from_message(msg) != lot:
+            raise RuntimeError("Renumbered premium header mismatch")
+        if sum(type(e).__name__ == "MessageEntityCustomEmoji" for e in ents) < 21 + len(lot):
+            raise RuntimeError("Renumbered premium emojis missing")
+        urls = {getattr(e, "url", None) for e in ents}
+        if rent not in urls or search not in urls:
+            raise RuntimeError("Channel-specific CTA links missing")
+        if f"укажите лот {lot} и даты" not in msg.message:
+            raise RuntimeError("Renumbered operator line missing")
+
+    if not upgraded or len(text.encode("utf-16-le")) // 2 > 1024:
+        raise RuntimeError("Renumber caption formatting or length invalid")
+    validate(SimpleNamespace(message=text, entities=entities))
+    client = await mtproto_user_client._new_client(cozy_catalog)
+    if client is None:
+        raise RuntimeError("MTProto session unavailable")
+    try:
+        channel = await client.get_entity(channel_name)
+        current = await client.get_messages(channel, ids=mid)
+        if not current or not getattr(current, "grouped_id", None) or not getattr(current, "media", None):
+            raise RuntimeError("Target is not an existing album caption")
+        old = publication_safety.lot_from_message(current)
+        if old not in (expected_old, lot):
+            raise RuntimeError("Target lot changed; refusing edit")
+        recent = await client.get_messages(channel, limit=300)
+        if any(m.id != mid and publication_safety.lot_from_message(m) == lot for m in recent):
+            raise RuntimeError("New lot already occupied in this channel")
+        if old != lot:
+            await publication_safety.assert_next_lot(client, channel, lot, exclude_ids={mid})
+        try:
+            await client.edit_message(channel, mid, text, formatting_entities=entities, link_preview=False)
+        except MessageNotModifiedError:
+            pass
+        verify = await client.get_messages(channel, ids=mid)
+        if not verify or verify.id != mid or verify.grouped_id != current.grouped_id or verify.message != text:
+            raise RuntimeError("Renumber readback mismatch; inspect original post before retry")
+        validate(verify)
+        return url, "renumbered"
+    finally:
+        await client.disconnect()
+
+
 def run_once():
     ws = _sheet()
     values = ws.get_all_values()
@@ -114,20 +176,23 @@ def run_once():
             except Exception:
                 LOG.exception("Reconciliation failed for lot %s", lot)
             continue
-        if status not in ("ready", "replace"):
+        if status not in ("ready", "replace", "renumber"):
             continue
         if not lot or not channel or not caption:
             ws.update_cell(row_number, 6, "Missing required queue data")
             ws.update_cell(row_number, 2, "failed")
             continue
         ids = [x.strip() for x in photo_ids.split(",") if x.strip()]
-        if len(ids) != 10:
+        if status != "renumber" and len(ids) != 10:
             ws.update_cell(row_number, 6, "Expected 10 Drive photo IDs")
             ws.update_cell(row_number, 2, "failed")
             continue
         ws.update_cell(row_number, 2, "processing")
         try:
-            link, outcome = asyncio.run(_publish(lot, caption, ids, channel, replace=(status == "replace")))
+            if status == "renumber":
+                link, outcome = asyncio.run(_renumber(lot, caption, url, channel, error))
+            else:
+                link, outcome = asyncio.run(_publish(lot, caption, ids, channel, replace=(status == "replace")))
             ws.update_cell(row_number, 5, link)
             ws.update_cell(row_number, 6, outcome)
             ws.update_cell(row_number, 2, "published")
