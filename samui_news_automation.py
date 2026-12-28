@@ -641,9 +641,16 @@ async def _publish(catalog, slot, items, state):
         from samui_news_publication_policy import PublicationTextRejected
         prepared = None
         post = None
-        for candidate in items[:8]:
+        fallback_candidates = []
+        # A confirmed empty source is a reserve, not a successful media match.
+        # Exhaust the entire editorial/freshness-approved pool before using a card.
+        for candidate in items:
             try:
                 candidate_media = await samui_news_media.collect(client, candidate, state.get("media_hashes", ()))
+                if not candidate_media[0]:
+                    if candidate_media[1]:
+                        fallback_candidates.append((candidate, candidate_media))
+                    continue
                 candidate_post = await asyncio.to_thread(_compose, [candidate], slot)
                 prepared, post = candidate_media, candidate_post
                 items = [candidate]
@@ -652,6 +659,16 @@ async def _publish(catalog, slot, items, state):
                 log.info("Samui News candidate deferred for media: %s", str(candidate.get("title", ""))[:120])
             except PublicationTextRejected:
                 log.info("Samui News candidate deferred for caption: %s", str(candidate.get("title", ""))[:120])
+        if prepared is None:
+            log.info("Samui News all %s eligible candidates checked; no publishable event media, reserve=%s", len(items), len(fallback_candidates))
+            for candidate, candidate_media in fallback_candidates:
+                try:
+                    candidate_post = await asyncio.to_thread(_compose, [candidate], slot)
+                    prepared, post = candidate_media, candidate_post
+                    items = [candidate]
+                    break
+                except PublicationTextRejected:
+                    log.info("Samui News reserve candidate deferred for caption: %s", str(candidate.get("title", ""))[:120])
         if prepared is None:
             log.info("Samui News no media-and-caption-verified candidates for slot=%s", slot)
             return

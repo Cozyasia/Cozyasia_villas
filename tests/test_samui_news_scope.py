@@ -54,3 +54,40 @@ class CandidateTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(publisher.mtproto_user_client,'_new_client',AsyncMock(return_value=client)), patch.object(media,'collect',AsyncMock(side_effect=[([f],a['url']),([f],b['url'])])), patch.object(publisher,'_compose',side_effect=[policy.PublicationTextRejected('bad'), 'Новость']), patch.object(publisher,'_completed',return_value=False), patch.object(publisher,'_mark') as mark:
             await publisher._publish(None,'slot',[a,b],{'stories':publisher.MAX_STORIES_PER_DAY})
         self.assertIn(b['url'], mark.call_args.args[-1]); self.assertNotIn(a['url'],mark.call_args.args[-1])
+
+    async def test_real_media_after_eighth_candidate_beats_earlier_card(self):
+        client = types.SimpleNamespace(get_entity=AsyncMock(return_value='channel'), send_file=AsyncMock(return_value=types.SimpleNamespace(id=42)), disconnect=AsyncMock())
+        items = [{'title': f'candidate {i}', 'url': f'https://a.org/news/{i}'} for i in range(10)]
+        f=io.BytesIO(b'image'); f.name='photo.jpg'
+        results=[([],i['url']) for i in items[:9]]+[([f],items[9]['url'])]
+        with patch.object(publisher.mtproto_user_client,'_new_client',AsyncMock(return_value=client)), patch.object(media,'collect',AsyncMock(side_effect=results)) as collect, patch.object(publisher,'_compose',return_value='Новость') as compose, patch.object(publisher,'_completed',return_value=False), patch.object(publisher,'_mark') as mark, patch.object(publisher,'_fallback_post_image',return_value=f) as card:
+            await publisher._publish(None,'slot',items,{'stories':publisher.MAX_STORIES_PER_DAY})
+        self.assertEqual(collect.await_count,10)
+        compose.assert_called_once_with([items[9]], 'slot')
+        self.assertIn(items[9]['url'],mark.call_args.args[-1])
+        card.assert_not_called()
+
+    async def test_card_only_after_all_media_candidates_checked(self):
+        client = types.SimpleNamespace(get_entity=AsyncMock(return_value='channel'), send_file=AsyncMock(return_value=types.SimpleNamespace(id=42)), disconnect=AsyncMock())
+        items=[{'title':'first','url':'https://a.org/first'}, {'title':'second','url':'https://a.org/second'}]
+        f=io.BytesIO(b'image'); f.name='photo.jpg'
+        with patch.object(publisher.mtproto_user_client,'_new_client',AsyncMock(return_value=client)), patch.object(media,'collect',AsyncMock(side_effect=[([],items[0]['url']),media.MediaUnavailable('blocked')])) as collect, patch.object(publisher,'_compose',return_value='Новость') as compose, patch.object(publisher,'_completed',return_value=False), patch.object(publisher,'_mark') as mark, patch.object(publisher,'_fallback_post_image',return_value=f) as card:
+            await publisher._publish(None,'slot',items,{'stories':publisher.MAX_STORIES_PER_DAY})
+        self.assertEqual(collect.await_count,2)
+        compose.assert_called_once_with([items[0]],'slot')
+        card.assert_called_once()
+
+    async def test_no_card_when_every_source_unavailable(self):
+        client=types.SimpleNamespace(get_entity=AsyncMock(return_value='channel'), send_file=AsyncMock(), disconnect=AsyncMock())
+        with patch.object(publisher.mtproto_user_client,'_new_client',AsyncMock(return_value=client)), patch.object(media,'collect',AsyncMock(side_effect=media.MediaUnavailable('blocked'))), patch.object(publisher,'_fallback_post_image') as card:
+            await publisher._publish(None,'slot',[{'title':'first','url':'https://a.org/first'}],{'stories':publisher.MAX_STORIES_PER_DAY})
+        card.assert_not_called()
+        client.send_file.assert_not_awaited()
+
+class FullPoolTests(unittest.TestCase):
+    def test_gate_keeps_all_fresh_eligible_candidates(self):
+        now=datetime(2026,12,28,11,tzinfo=timezone.utc)
+        items=[{'title':f'Samui airport news report {word}', 'published':now.isoformat(), 'url':f'https://a.org/{word}'} for word in ('alpha','bravo','charlie','delta','echo','foxtrot','golf','hotel','india','juliet')]
+        publish, ranked=sources._should_publish_enhanced(items,{'posts':0},now)
+        self.assertTrue(publish)
+        self.assertEqual(len(ranked),len(items))

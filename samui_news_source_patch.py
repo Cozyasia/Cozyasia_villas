@@ -863,9 +863,8 @@ def _should_publish_enhanced(
                 str(item.get("url", ""))[:500],
             )
             _record_rejection(state, item, "insufficient_importance")
-    local = [x for x in ranked if _priority(x)[0]]
-    national = [x for x in ranked if not _priority(x)[0]]
-    return publish, (local[:5] + national[:3]) if publish else []
+    # Keep the bounded discovery pool intact for media-first selection.
+    return publish, ranked if publish else []
 
 
 def _compose_without_ai(news, items):
