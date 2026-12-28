@@ -63,7 +63,19 @@ GOOGLE_QUERIES = (
     "Surat Thani news",
     "สุราษฎร์ธานี ข่าว",
     "Surat Thani province ferry airport tourism police",
+    "Thailand visa immigration tourism aviation travel rules",
+    "Thailand government cabinet elections parliament laws economy",
+    "Bangkok airport transport tourism public safety",
+    "ประเทศไทย วีซ่า ตรวจคนเข้าเมือง นักท่องเที่ยว",
+    "รัฐบาลไทย คณะรัฐมนตรี เลือกตั้ง กฎหมาย",
+    "กรุงเทพ สนามบิน การเดินทาง นักท่องเที่ยว",
 )
+DIRECT_FEEDS = (
+    ("Bangkok Post", "https://www.bangkokpost.com/rss/data/thailand.xml"),
+    ("The Thaiger", "https://thethaiger.com/feed"),
+)
+_NATIONAL_GEO = re.compile(r"thailand|\bthai\b|bangkok|pattaya|phuket|таиланд|тайланд|бангкок|паттай|пхукет|ประเทศไทย|รัฐบาลไทย|กรุงเทพ|พัทยา|ภูเก็ต", re.I)
+_NATIONAL_TOPIC = re.compile(r"visa|immigration|entry rules|government|cabinet|election|parliament|prime minister|regulation|\blaw\b|economy|airport|flight|rail|transport|tourism|tourist|storm|flood|safety|travel warning|exchange rate|baht|виз|иммигра|въезд|правительств|кабинет|выбор|парламент|премьер|закон|экономик|аэропорт|рейс|транспорт|турист|шторм|наводнен|безопасност|курс бат|วีซ่า|ตรวจคนเข้าเมือง|รัฐบาล|คณะรัฐมนตรี|รัฐสภา|เลือกตั้ง|นายก|กฎหมาย|เศรษฐกิจ|สนามบิน|เที่ยวบิน|ขนส่ง|ท่องเที่ยว|นักท่องเที่ยว|พายุ|น้ำท่วม|ความปลอดภัย|ค่าเงินบาท", re.I)
 
 _GEO_RE = re.compile(
     r"(?:koh\s*samui|ko\s*samui|samui|สมุย|самуи|"
@@ -112,6 +124,15 @@ def _strip(value: str) -> str:
 
 def _geo_match(text: str) -> bool:
     return bool(_GEO_RE.search(text or ""))
+
+
+def _coverage_match(text: str) -> bool:
+    return _geo_match(text) or bool(_NATIONAL_GEO.search(text or "") and _NATIONAL_TOPIC.search(text or ""))
+
+
+def _priority(item: dict):
+    text = " ".join((item.get("title", ""), item.get("text", "")))
+    return (int(_geo_match(text)), _importance_enhanced(item))
 
 
 def _split_env_list(name: str) -> list[str]:
@@ -192,6 +213,8 @@ def _importance_enhanced(item: dict) -> int:
         score += 2
     if _geo_match(text):
         score += 1
+    if not _geo_match(text) and _coverage_match(text):
+        score += 3
     if item.get("novelty") == "update":
         score += 2
     return score
@@ -348,7 +371,7 @@ def _google_candidates() -> list[dict]:
                         break
                 key = link or title.lower()
                 body = f"{title} {desc}"
-                if not title or not link or key in seen or not _geo_match(body):
+                if not title or not link or key in seen or not _coverage_match(body):
                     continue
                 seen.add(key)
                 items.append(
@@ -365,7 +388,37 @@ def _google_candidates() -> list[dict]:
                 )
         except Exception:
             log.exception("Expanded news feed failed: %s", query)
-    return items[:60]
+    local = [x for x in items if _priority(x)[0]]
+    national = [x for x in items if not _priority(x)[0]]
+    return local[:45] + national[:25]
+
+
+def _direct_candidates() -> list[dict]:
+    """Use public publisher RSS article URLs, independent of Google redirects."""
+    from samui_news_media import _article_url
+    items, seen = [], set()
+    for name, feed in DIRECT_FEEDS:
+        try:
+            response = requests.get(feed, timeout=15, headers={"User-Agent": "SamuiNews/3.0"})
+            response.raise_for_status()
+            root = ET.fromstring(response.content)
+            for node in root.findall(".//item")[:30]:
+                title = _strip(node.findtext("title"))
+                link = _strip(node.findtext("link"))
+                desc = _strip(node.findtext("description"))
+                date = _strip(node.findtext("pubDate"))
+                if not title or not date or link in seen or not _article_url(link, feed):
+                    continue
+                if not _coverage_match(title + " " + desc):
+                    continue
+                seen.add(link)
+                items.append({"title": title, "url": link, "article_url": link,
+                              "published": date, "source_name": name,
+                              "source_url": feed, "source_kind": "direct_rss",
+                              "text": desc or title})
+        except (requests.RequestException, ET.ParseError, ValueError):
+            log.warning("Publisher RSS unavailable: %s", name, exc_info=True)
+    return items
 
 
 def _clean_tg_ref(value: str) -> str:
@@ -792,8 +845,8 @@ def _should_publish_enhanced(
     ).total_seconds() < min_gap_seconds:
         log.info("Publication gate: minimum posting interval not elapsed")
         return False, []
-    ranked = sorted(fresh, key=_importance_enhanced, reverse=True)
-    best = _importance_enhanced(ranked[0])
+    ranked = sorted(fresh, key=_priority, reverse=True)
+    best = max(_importance_enhanced(x) for x in ranked)
     publish = (
         best >= 3
         or (best >= 2 and len(ranked) >= 2)
@@ -810,7 +863,9 @@ def _should_publish_enhanced(
                 str(item.get("url", ""))[:500],
             )
             _record_rejection(state, item, "insufficient_importance")
-    return publish, ranked[:5] if publish else []
+    local = [x for x in ranked if _priority(x)[0]]
+    national = [x for x in ranked if not _priority(x)[0]]
+    return publish, (local[:5] + national[:3]) if publish else []
 
 
 def _compose_without_ai(news, items):
@@ -845,7 +900,7 @@ def _compose_factory(news):
             for i, x in enumerate(items)
         )
         prompt = f"""Ты — редактор русскоязычного Telegram-канала Samui News. Сейчас {slot} по местному времени.
-География канала: Ко Самуи, Ко Панган, Ко Тао и провинция Сураттхани.
+География: прежде всего Ко Самуи, Ко Панган, Ко Тао и Сураттхани; также значимые новости Таиланда, Бангкока и других регионов. Точно укажи место события, не представляй Бангкок или общенациональную новость как событие на Самуи.
 Освети только переданное событие. Не выдумывай факты.
 Кандидаты с verdict=update можно публиковать как продолжение старой темы ТОЛЬКО через новые факты из поля facts;
 не пересказывай старую историю заново. Если это update, прямо обозначь «Обновление».
@@ -856,9 +911,9 @@ def _compose_factory(news):
 Сделай компактный пост на русском. Видимый текст — максимум {news.POST_CAPTION_TARGET_CHARS} знаков:
 первая строка — тематический emoji + жирный заголовок в HTML;
 каждый пункт: смысловой emoji, <b>короткий подзаголовок</b> и 1 короткое предложение;
-после каждого пункта строка «Источник: <a href=\"URL\">название источника</a>»;
+после каждого пункта строка «Источник: <a href=\"URL\">название источника на русском</a>»;
 в конце: «🌊 Samui News — Самуи • Панган • Ко Тао • Сураттхани.» и 3–5 релевантных хэштегов.
-Верни только готовый HTML; допустимы теги b, i, a. Не добавляй markdown.
+Весь видимый текст на русском, кроме фирменного названия Samui News. Не оставляй тайские или английские фразы, не дублируй перевод. Верни только готовый HTML; допустимы теги b, i, a. Не добавляй markdown.
 
 Кандидаты:\n{payload}"""
         try:
@@ -929,6 +984,7 @@ def apply(news, mt, catalog):
 
     def _fetch_candidates_enhanced():
         global _RECENT_CHANNEL_POSTS, _LAST_TG_SOURCES
+        direct = _direct_candidates()
         google = _google_candidates()
         facebook = _facebook_graph_candidates() + _facebook_public_candidates()
         telegram, recent, sources = [], [], []
@@ -941,7 +997,7 @@ def apply(news, mt, catalog):
         if recent:
             _RECENT_CHANNEL_POSTS = recent
         _LAST_TG_SOURCES = sources
-        all_candidates = google + telegram + facebook
+        all_candidates = direct + google + telegram + facebook
         _attach_media_alternatives(all_candidates)
         combined = _dedupe_candidate_list(all_candidates)
         recent_keys = set()
@@ -955,17 +1011,18 @@ def apply(news, mt, catalog):
             recent_keys.add(event_dedup.build_event_key(recent_item, datetime.now(timezone.utc)))
         global _RECENT_EVENT_KEYS
         _RECENT_EVENT_KEYS = recent_keys
-        novel = _llm_novelty(news, combined, _RECENT_CHANNEL_POSTS)
+        novel = _llm_novelty(news, sorted(combined, key=_priority, reverse=True), _RECENT_CHANNEL_POSTS)
         log.info(
-            "Regional news scan: google=%s telegram=%s facebook=%s public_tg_sources=%s recent_channel_posts=%s novel=%s",
-            len(google),
+            "Regional news scan: direct=%s google=%s telegram=%s facebook=%s public_tg_sources=%s recent_channel_posts=%s novel=%s",
+            len(direct), len(google),
             len(telegram),
             len(facebook),
             len(sources),
             len(_RECENT_CHANNEL_POSTS),
             len(novel),
         )
-        return sorted(novel, key=_importance_enhanced, reverse=True)[:40]
+        ranked = sorted(novel, key=_priority, reverse=True)
+        return [x for x in ranked if _priority(x)[0]][:30] + [x for x in ranked if not _priority(x)[0]][:15]
 
     news._fetch_candidates = _fetch_candidates_enhanced
     log.info(

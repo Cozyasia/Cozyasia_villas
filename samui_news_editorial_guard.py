@@ -61,18 +61,18 @@ _ASSET_OR_SERVICE_RE = re.compile(
 _NEWS_EVENT_RE = re.compile(
     r"(?:earthquake|tremor|seismic|warning|storm|flood|landslide|accident|crash|collision|"
     r"fire|blaze|explosion|police|arrest|charged|investigat|missing|rescue|drown|death|killed|injured|"
-    r"immigration|visa|law\b|regulation|government|municipal|authorit|court|airport|flight|ferry|"
+    r"immigration|visa|law\b|regulation|government|cabinet|election|parliament|prime minister|economy|exchange rate|municipal|authorit|court|airport|flight|ferry|"
     r"boat\b|pier|road|traffic|closure|closed|reopen|resum|cancel|power\s+outage|water\s+outage|"
     r"electricity|weather|festival|public\s+event|tourism|tourist\s+arrivals?|statistics|record\s+number|"
     r"environment|pollution|beach\s+cleanup|waste|hospital|public\s+health|school|official|"
     r"землетряс|сейсм|предупреж|шторм|наводнен|ополз|авари|дтп|столкнов|пожар|взрыв|"
     r"полици|задерж|арест|обвин|расслед|пропал|розыск|спас|утон|погиб|ранен|"
-    r"иммигра|виз|закон|регламент|правил|постановлен|власт|администрац|суд|аэропорт|рейс|паром|"
+    r"иммигра|виз|закон|регламент|правил|постановлен|власт|правительств|выбор|парламент|премьер|экономик|курс бат|администрац|суд|аэропорт|рейс|паром|"
     r"лодк|пирс|дорог|движен|перекры|закры|возобнов|отмен|электр|отключ|водоснаб|погод|"
     r"фестивал|мероприят|туризм|турист(?:ов|ы)|статист|рекорд|эколог|загрязнен|пляж|мусор|"
     r"больниц|госпитал|здравоохран|школ|официальн|"
     r"แผ่นดินไหว|พายุ|น้ำท่วม|ดินถล่ม|อุบัติเหตุ|ไฟไหม้|ระเบิด|ตำรวจ|จับกุม|สอบสวน|สูญหาย|"
-    r"กู้ภัย|เสียชีวิต|บาดเจ็บ|ตรวจคนเข้าเมือง|วีซ่า|กฎหมาย|เทศบาล|ศาล|สนามบิน|เที่ยวบิน|"
+    r"กู้ภัย|เสียชีวิต|บาดเจ็บ|ตรวจคนเข้าเมือง|วีซ่า|กฎหมาย|รัฐบาล|คณะรัฐมนตรี|เลือกตั้ง|รัฐสภา|นายก|เศรษฐกิจ|ค่าเงินบาท|เทศบาล|ศาล|สนามบิน|เที่ยวบิน|"
     r"เรือเฟอร์รี่|ท่าเรือ|ถนน|จราจร|ปิด|เปิดใหม่|ยกเลิก|ไฟฟ้าดับ|น้ำประปา|อากาศ|เทศกาล|"
     r"ท่องเที่ยว|สิ่งแวดล้อม|โรงพยาบาล|โรงเรียน|ประกาศ)",
     re.I,

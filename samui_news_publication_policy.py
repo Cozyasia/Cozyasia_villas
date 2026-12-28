@@ -8,6 +8,16 @@ URL = re.compile(r"https?://[^\s<>]+|www\.[^\s<>]+", re.I)
 SOURCE = re.compile(r"^\s*(?:Источник|Источники|Source|Sources)\s*:", re.I)
 ENGLISH = re.compile(r"\b[A-Za-z]{3,}(?:[ -]+[A-Za-z]{3,})+\b")
 
+class PublicationTextRejected(ValueError):
+    """The candidate caption failed editorial checks; another can be tried."""
+
+
+def _foreign_text(text):
+    visible = html.unescape(re.sub(r"<[^>]+>", "", text))
+    visible = re.sub(r"\bSamui News\b", "", visible, flags=re.I)
+    return bool(THAI.search(visible) or ENGLISH.search(visible))
+
+
 def normalize_names(text):
     """Use established Russian spellings of personal names, not city translations."""
     # Also covers compact hashtag variants without touching references to Paris as a city.
@@ -18,7 +28,7 @@ def clean(text):
     text = re.sub(r"<a\b[^>]*>(.*?)</a>", r"\1", text, flags=re.I | re.S)
     text = "\n".join(line for line in text.splitlines() if not SOURCE.match(html.unescape(re.sub(r"<[^>]+>", "", line))))
     text = URL.sub("", text).strip()
-    if THAI.search(text) or ENGLISH.search(re.sub(r"<[^>]+>", "", text)):
+    if _foreign_text(text):
         from openai import OpenAI
         response = OpenAI(api_key=os.environ.get("OPENAI_API_KEY")).chat.completions.create(
             model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
@@ -32,7 +42,7 @@ def clean(text):
     visible = html.unescape(re.sub(r"<[^>]+>", "", text))
     # Never publish untranslated English headlines or sentences.
     # Short official names and isolated proper nouns are permitted.
-    if THAI.search(text) or ENGLISH.search(visible) or URL.search(text) or not visible.strip() or len(visible) > 900:
-        raise ValueError("Samui News: publication contains unsupported script, URL or empty text")
+    if _foreign_text(text) or URL.search(text) or not visible.strip() or len(visible) > 900:
+        raise PublicationTextRejected("Samui News: caption failed language, URL, length or empty-text checks")
     return text
 

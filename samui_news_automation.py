@@ -638,18 +638,23 @@ async def _publish(catalog, slot, items, state):
         channel = await client.get_entity(CHANNEL)
         # One event per post ensures every attached image/video refers to the
         # caption; don't record unselected digest candidates as published.
+        from samui_news_publication_policy import PublicationTextRejected
         prepared = None
-        for candidate in items[:5]:
+        post = None
+        for candidate in items[:8]:
             try:
-                prepared = await samui_news_media.collect(client, candidate, state.get("media_hashes", ()))
+                candidate_media = await samui_news_media.collect(client, candidate, state.get("media_hashes", ()))
+                candidate_post = await asyncio.to_thread(_compose, [candidate], slot)
+                prepared, post = candidate_media, candidate_post
                 items = [candidate]
                 break
             except samui_news_media.MediaUnavailable:
                 log.info("Samui News candidate deferred for media: %s", str(candidate.get("title", ""))[:120])
+            except PublicationTextRejected:
+                log.info("Samui News candidate deferred for caption: %s", str(candidate.get("title", ""))[:120])
         if prepared is None:
-            log.info("Samui News no media-verified candidates for slot=%s", slot)
+            log.info("Samui News no media-and-caption-verified candidates for slot=%s", slot)
             return
-        post = await asyncio.to_thread(_compose, items, slot)
         urls = [x["url"] for x in items[:8] if x.get("url")]
         # Persist event identity alongside source URLs in the existing state sheet.
         # The metadata is parsed separately and never treated as a source URL.

@@ -46,6 +46,10 @@ _GEO_ALIASES = (
     ("phangan", r"(?:koh\s+phangan|ko\s+phangan|koh\s+pha.?ngan|панган|пханган|เกาะพะงัน)"),
     ("tao", r"(?:koh\s+tao|ko\s+tao|ко\s+тао|тао|เกาะเต่า)"),
     ("surat_thani", r"(?:surat\s+thani|สุราษฎร์ธานี|суратт?хани|суратт?ани)"),
+    ("bangkok", r"(?:bangkok|กรุงเทพ|бангкок)"),
+    ("pattaya", r"(?:pattaya|พัทยา|паттай)"),
+    ("phuket", r"(?:phuket|ภูเก็ต|пхукет)"),
+    ("thailand", r"(?:thailand|ประเทศไทย|таиланд|тайланд)"),
 )
 
 _STOPWORDS = {
@@ -236,3 +240,4 @@ __all__ = [
     "is_material_update",
     "normalize",
 ]
+
