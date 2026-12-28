@@ -50,6 +50,7 @@ class Scan:
     assets: list[Asset] = field(default_factory=list)
     complete: bool = True
     page: str = ""
+    article_text: str = ""
 
 
 class MediaUnavailable(RuntimeError):
@@ -142,6 +143,8 @@ class PageParser(HTMLParser):
         self._video = 0
         self.embedded_video = False
         self.article_evidence = False
+        self.article_parts = []
+        self.structured_text = []
         self.google_signature = None
         self.google_timestamp = None
 
@@ -158,7 +161,7 @@ class PageParser(HTMLParser):
         parent_content = self.stack[-1][1] if self.stack else False
         parent_ignore = self.stack[-1][2] if self.stack else False
         inside = parent_content or bool(_CONTENT.search(marker)) or tag in ("article", "main")
-        ignored = parent_ignore or tag in ("nav", "aside", "footer", "header") or bool(_IGNORE.search(marker))
+        ignored = parent_ignore or tag in ("nav", "aside", "footer", "header", "script", "style", "noscript", "form") or bool(_IGNORE.search(marker))
         if tag not in _VOID:
             self.stack.append((tag, inside, ignored))
         inside = inside and not ignored
@@ -226,6 +229,10 @@ class PageParser(HTMLParser):
             self._heading_parts.append(data)
         if self._json:
             self._chunks.append(data)
+        if self.stack and self.stack[-1][1] and not self.stack[-1][2] and any(t in ("p","li","h2","h3","td","th","blockquote") for t, _, _ in self.stack):
+            value = " ".join(data.split())
+            if value and len(self.article_parts) < 3000:
+                self.article_parts.append(value)
 
     def structured(self, obj, article=False):
         if isinstance(obj, list):
@@ -241,6 +248,8 @@ class PageParser(HTMLParser):
                     self.titles.append(obj["headline"])
                 if isinstance(obj.get("datePublished"), str):
                     self.dates.append(obj["datePublished"])
+                if isinstance(obj.get("articleBody"), str):
+                    self.structured_text.append(obj["articleBody"])
                 images = obj.get("image", [])
                 for x in images if isinstance(images, list) else [images]:
                     self.add("photo", (x.get("contentUrl") or x.get("url")) if isinstance(x, dict) else x, "article structured photo")
@@ -473,7 +482,11 @@ def _parse_article(url, item, *, verify_title=False):
     incomplete = parser.embedded_video and not any(x.kind == "video" for x in assets)
     log.info("Article media scan host=%s photos=%s videos=%s incomplete=%s", urlsplit(page).hostname,
              sum(x.kind == "photo" for x in assets), sum(x.kind == "video" for x in assets), incomplete)
-    return Scan(assets, not incomplete, page)
+    # Only the resolved article body, not the surrounding comments or ads.
+    body = " ".join(parser.article_parts)
+    structured = " ".join(parser.structured_text)
+    article_text = " ".join((structured if len(structured) > len(body) else body).split())[:18000]
+    return Scan(assets, not incomplete, page, article_text)
 
 
 def scan_page(item):
@@ -519,20 +532,41 @@ def photo(raw):
 
 
 def _photo_signature(file):
-    """Compare normalized image pixels, not JPEG bytes or file dimensions."""
+    """Keep a small image for comparing different crops of the same original."""
     with Image.open(io.BytesIO(file.getvalue())) as im:
         im = ImageOps.exif_transpose(im).convert("RGB")
         aspect = im.width / im.height
-        pixels = im.resize((32, 32), Image.Resampling.LANCZOS).tobytes()
-        return aspect, pixels
+        im.thumbnail((192,192), Image.Resampling.LANCZOS)
+        return aspect, im.copy()
+
+
+def _pixel_match(a, b):
+    pa = a.resize((32,32), Image.Resampling.LANCZOS).tobytes()
+    pb = b.resize((32,32), Image.Resampling.LANCZOS).tobytes()
+    differences = [abs(x-y) for x,y in zip(pa,pb)]
+    return sum(differences) / len(differences) <= 7 and sum(d > 25 for d in differences) / len(differences) <= .045
 
 
 def _same_photo(a, b):
-    # A conservative visual threshold: preserve different shots of the same event.
-    if abs(a[0] / b[0] - 1) > .035:
-        return False
-    differences = [abs(x-y) for x,y in zip(a[1], b[1])]
-    return sum(differences) / len(differences) <= 7 and sum(d > 25 for d in differences) / len(differences) <= .045
+    if abs(a[0] / b[0] - 1) <= .035 and _pixel_match(a[1], b[1]):
+        return True
+    # Compare a narrower crop to the full frame in both directions. Keep a
+    # strict pixel threshold so similar but distinct event photos are retained.
+    for source, target in ((a,b),(b,a)):
+        im = source[1]
+        w, h = im.size
+        target_aspect = target[0]
+        crop_w = min(w, h * target_aspect)
+        crop_h = min(h, w / target_aspect)
+        for zoom in (1, .9, .8, .7, .6):
+            cw, ch = crop_w * zoom, crop_h * zoom
+            for x in (0,.25,.5,.75,1):
+                for y in (0,.25,.5,.75,1):
+                    left, top = (w-cw)*x, (h-ch)*y
+                    crop = im.crop((round(left),round(top),round(left+cw),round(top+ch)))
+                    if _pixel_match(crop, target[1]):
+                        return True
+    return False
 
 
 def visually_duplicate(file, signatures):
@@ -612,6 +646,9 @@ def _http_media(item):
                     not item.get("media_incomplete"), item["url"])
     else:
         scan = scan_page(item)
+    if scan.article_text:
+        item["article_text"] = scan.article_text
+        item["article_text_url"] = scan.page
     files, seen, signatures = [], set(), []
     video_expected = any(x.kind == "video" for x in scan.assets)
     failed = not scan.complete
@@ -734,6 +771,9 @@ async def collect(client, item, used_hashes=()):
                     continue
                 if requires_video and not any(f.name.endswith(".mp4") for f in files):
                     continue
+                if candidate is not item and not item.get("article_text") and candidate.get("article_text"):
+                    item["article_text"] = candidate["article_text"]
+                    item["article_text_url"] = candidate.get("article_text_url", page)
                 return files, page
             empty_source = page
         except Exception as exc:

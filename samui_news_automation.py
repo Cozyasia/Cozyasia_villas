@@ -608,9 +608,24 @@ def _post_image(items, post):
     return _fallback_post_image(title, subtitle), "branded_fallback"
 
 
+def _with_event_map(post):
+    """Build a bounded Google Maps search, not an invented coordinate link."""
+    for line in post.splitlines():
+        visible = _plain(line)
+        if not visible.startswith("📍 Место:"):
+            continue
+        place = visible.split(":",1)[1].strip()
+        if not 8 <= len(place) <= 180 or "," not in place or re.search(r"уточня|не указ|неизвест|не подтверж|https?://", place, re.I):
+            return post
+        url = "https://www.google.com/maps/search/?" + urllib.parse.urlencode({"api":1, "query":place + ", Thailand"})
+        return post + '\n<a href="' + html.escape(url, quote=True) + '">📍 Открыть на карте</a>'
+    return post
+
+
 async def _send_post_with_required_image(client, channel, post, items, slot, prepared=None):
     """Send verified event media; never replace a failed source upload with a card."""
     files, source = prepared if prepared is not None else await samui_news_media.collect(client, items[0])
+    post = _with_event_map(post)
     if not files:
         title, subtitle = _story_copy(post)
         files = [_fallback_post_image(title, subtitle)]
@@ -620,8 +635,8 @@ async def _send_post_with_required_image(client, channel, post, items, slot, pre
         # Credit the source that actually provided the media, even when it is
         # an alternative report of the same event.
         post += '\nФото/видео: <a href="' + html.escape(source, quote=True) + '">источник</a>'
-        if len(_plain(post).encode("utf-16-le")) // 2 > 1024:
-            raise RuntimeError("Caption exceeds Telegram media caption limit")
+    if len(_plain(post).encode("utf-16-le")) // 2 > 1024:
+        raise RuntimeError("Caption exceeds Telegram media caption limit")
     payload = files[0] if len(files) == 1 else files
     sent = await client.send_file(
         channel, payload, caption=post, parse_mode="html",
@@ -849,6 +864,70 @@ async def _repair_post_303(catalog):
         await client.disconnect()
 
 
+# One-time correction of the exact album reported by the channel owner.
+_REPAIR_304_SLOT = "2026-12-28-post304-event-details"
+_REPAIR_304_ARTICLE = "https://thethaiger.com/guides/best-of/lifestyle/udon-thani-countdown-2027"
+_REPAIR_304_CAPTION = (
+    "🎉 <b>Новогодний концерт в Удонтхани: вход до 19:00 бесплатный</b>\n\n"
+    "31 декабря в Удонтхани, столице одноимённой провинции на северо-востоке Таиланда (регион Исан), "
+    "пройдёт празднование Нового года. В программе — выступления четырёх тайских артистов и фейерверк.\n\n"
+    "📍 Место: площадка The Land, комплекс UD Town, Удонтхани.\n"
+    "🕕 Вход с 18:00 до 19:00 бесплатный, после 19:00 — 100 бат за стоячее место. Время местное.\n"
+    '<a href="https://www.google.com/maps/search/?api=1&amp;query=The+Land+UD+Town+Udon+Thani+Thailand">📍 Открыть на карте</a>\n\n'
+    "🌊 Samui News — Самуи • Панган • Ко Тао • Сураттхани.\n"
+    "#Удонтхани #НовыйГод2027 #Таиланд #Концерт\n"
+    '<a href="' + _REPAIR_304_ARTICLE + '">Источник и иллюстрация: The Thaiger</a>'
+)
+
+
+async def _repair_post_304(catalog):
+    if CHANNEL != "samui_news_ru" or datetime.now(TZ).strftime("%Y-%m-%d") != "2026-12-28":
+        return
+    if await asyncio.to_thread(_completed, catalog, _REPAIR_304_SLOT, "repair"):
+        return
+    client = await mtproto_user_client._new_client(catalog)
+    if not client:
+        raise RuntimeError("News correction 304: MTProto unavailable")
+    try:
+        channel = await client.get_entity(CHANNEL)
+        anchor = await client.get_messages(channel, ids=304)
+        if not anchor or not getattr(anchor, "photo", None):
+            return
+        group = getattr(anchor, "grouped_id", None)
+        members = [anchor]
+        if group:
+            neighbors = await client.get_messages(channel, ids=list(range(304,309)))
+            members = [m for m in neighbors if m and m.grouped_id == group]
+        target = next((m for m in members if "Удонтхани" in (getattr(m, "raw_text", "") or "") and
+                       "концерт" in (getattr(m, "raw_text", "") or "").lower() and
+                       getattr(m, "photo", None)), None)
+        if not target:
+            log.warning("News correction 304 refused: unexpected album")
+            return
+        if "регион Исан" not in target.raw_text:
+            await client.edit_message(channel, target.id, _REPAIR_304_CAPTION, parse_mode="html")
+        after = await client.get_messages(channel, ids=target.id)
+        if not after or "регион Исан" not in after.raw_text or "100 бат" not in after.raw_text:
+            raise RuntimeError("News correction 304: caption verification failed")
+        if len(members) == 2 and all(getattr(m,"photo",None) for m in members):
+            duplicate = next(m for m in members if m.id != target.id)
+            if not getattr(duplicate,"raw_text",""):
+                a = samui_news_media.photo(await client.download_media(target, file=bytes))
+                b = samui_news_media.photo(await client.download_media(duplicate, file=bytes))
+                if a and b and samui_news_media._same_photo(samui_news_media._photo_signature(a), samui_news_media._photo_signature(b)):
+                    await client.delete_messages(channel,[duplicate.id],revoke=True)
+                    remaining = await client.get_messages(channel, ids=duplicate.id)
+                    if remaining:
+                        raise RuntimeError("News correction 304: duplicate deletion verification failed")
+                    log.info("Samui News post 304 duplicate photo removed mid=%s",duplicate.id)
+                else:
+                    log.warning("Samui News post 304 duplicate removal uncertain; retained")
+        await asyncio.to_thread(_mark, catalog, _REPAIR_304_SLOT, "repair", _REPAIR_304_CAPTION, target.id, [_REPAIR_304_ARTICLE])
+        log.info("Samui News post 304 event details corrected and verified mid=%s",target.id)
+    finally:
+        await client.disconnect()
+
+
 def ensure_started(catalog):
     global _STARTED
     with _LOCK:
@@ -865,6 +944,10 @@ def ensure_started(catalog):
             asyncio.run(_repair_post_303(catalog))
         except Exception:
             log.exception("Samui News post 303 photo repair failed; scheduler continues")
+        try:
+            asyncio.run(_repair_post_304(catalog))
+        except Exception:
+            log.exception("Samui News post 304 correction failed; scheduler continues")
         last_scan_hour = None
         while True:
             try:

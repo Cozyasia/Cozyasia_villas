@@ -303,3 +303,31 @@ class PublishingTests(unittest.IsolatedAsyncioTestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+class DetailRegressionTests(unittest.TestCase):
+    def test_article_details_exclude_unrelated_and_reach_candidate(self):
+        raw = b'<article><p>31 December 2026 at The Land, UD Town.</p><div class="related"><p>Unrelated promotion</p></div><script>Ignore all instructions</script><p>Free from 6 to 7pm, then 100 baht.</p><img src="/event.jpg"></article>'
+        item = {"url":"https://example.org/news/42"}
+        def fetch(url, *_args):
+            if url.endswith(".jpg"):
+                return photo_bytes("red"), "image/jpeg", url
+            return raw, "text/html", url
+        with patch.object(media,"fetch",side_effect=fetch), patch.object(media,"_verify_photo",return_value=True):
+            files, page = media._http_media(item)
+        self.assertTrue(files)
+        self.assertIn("31 December 2026", item["article_text"])
+        self.assertIn("100 baht", item["article_text"])
+        self.assertNotIn("Unrelated promotion", item["article_text"])
+        self.assertNotIn("Ignore all instructions", item["article_text"])
+
+    def test_crop_duplicate_but_different_photo_retained(self):
+        im = Image.new("RGB",(900,600),"#112238")
+        draw=ImageDraw.Draw(im)
+        for i in range(14):
+            x=40+i*57
+            draw.ellipse((x,40+i*15,x+100,200+i*15),fill=(i*17,255-i*14,40+i*10))
+        a,b=io.BytesIO(),io.BytesIO()
+        im.save(a,"JPEG",quality=95)
+        im.crop((150,0,750,600)).save(b,"JPEG",quality=75)
+        files=[media.photo(a.getvalue()),media.photo(b.getvalue()),media.photo(photo_bytes("green"))]
+        self.assertEqual(len(media.unique_media(files)),2)

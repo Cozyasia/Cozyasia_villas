@@ -91,3 +91,19 @@ class FullPoolTests(unittest.TestCase):
         publish, ranked=sources._should_publish_enhanced(items,{'posts':0},now)
         self.assertTrue(publish)
         self.assertEqual(len(ranked),len(items))
+
+class DetailedCaptionTests(unittest.TestCase):
+    def test_map_link_only_for_concrete_venue(self):
+        caption = "Концерт\n📍 Место: UD Town, Удонтхани"
+        self.assertIn("https://www.google.com/maps/search/", publisher._with_event_map(caption))
+        self.assertEqual(publisher._with_event_map("📍 Место: уточняется, Таиланд"),"📍 Место: уточняется, Таиланд")
+
+    def test_editor_receives_article_and_event_date_requirements(self):
+        api=Mock()
+        api.chat.completions.create.return_value=types.SimpleNamespace(choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="Новость"))])
+        with patch.dict(sys.modules, {"openai":types.SimpleNamespace(OpenAI=Mock(return_value=api))}):
+            sources._compose_factory(publisher)([{"title":"New Year concert", "text":"Short", "article_text":"31 December, 100 baht after 7pm"}],"slot")
+        prompt=api.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("31 December, 100 baht after 7pm",prompt)
+        self.assertIn("дату мероприятия (не дату публикации)",prompt)
+        self.assertIn("2–4 информативных предложения",prompt)
