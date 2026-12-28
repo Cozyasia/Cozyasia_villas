@@ -804,6 +804,51 @@ async def _publish_manual_weather(catalog):
         await client.disconnect()
 
 
+# One-time in-place media repair for the existing news item, not a new post.
+_REPAIR_303_SLOT = "2026-12-28-post303-real-photo"
+_REPAIR_303_ARTICLE = "https://thethaiger.com/news/bangkok/chinese-student-rescued-bangkok-150-million-baht-ransom-video"
+_REPAIR_303_PHOTO = "https://mpics2.mgronline.com/pics/Images/569000012324301.JPEG"
+_REPAIR_303_CREDIT = "Фото: Matichon / The Thaiger"
+
+
+async def _repair_post_303(catalog):
+    if CHANNEL != "samui_news_ru" or datetime.now(TZ).strftime("%Y-%m-%d") != "2026-12-28":
+        return
+    if await asyncio.to_thread(_completed, catalog, _REPAIR_303_SLOT, "repair"):
+        return
+    client = await mtproto_user_client._new_client(catalog)
+    if not client:
+        raise RuntimeError("News photo repair: MTProto session unavailable")
+    try:
+        channel = await client.get_entity(CHANNEL)
+        target = await client.get_messages(channel, ids=303)
+        body = getattr(target, "raw_text", "") or ""
+        if not target or not getattr(target, "photo", None) or "Спасение студента в Бангкоке" not in body or "18-летний китайский студент" not in body:
+            log.warning("News photo repair 303 refused: unexpected target")
+            return
+        if _REPAIR_303_CREDIT in body:
+            await asyncio.to_thread(_mark, catalog, _REPAIR_303_SLOT, "repair", body, 303, [_REPAIR_303_ARTICLE, _REPAIR_303_PHOTO])
+            return
+        raw, content_type, _ = await asyncio.to_thread(samui_news_media.fetch, _REPAIR_303_PHOTO, samui_news_media.MAX_IMAGE, _REPAIR_303_ARTICLE)
+        image = samui_news_media.photo(raw) if content_type.startswith("image/") else None
+        if not image:
+            raise RuntimeError("News photo repair 303: source image unavailable; original retained")
+        from telethon.extensions import html as tg_html
+        caption = tg_html.unparse(target.message or body, getattr(target, "entities", None) or [])
+        caption += '\n\n<a href="' + _REPAIR_303_ARTICLE + '">' + _REPAIR_303_CREDIT + '</a>'
+        if len(_plain(caption).encode("utf-16-le")) // 2 > 1024:
+            raise RuntimeError("News photo repair 303: caption exceeds limit")
+        before_photo = getattr(target.photo, "id", None)
+        await client.edit_message(channel, 303, text=caption, file=image, parse_mode="html", force_document=False)
+        after = await client.get_messages(channel, ids=303)
+        if not after or not getattr(after, "photo", None) or getattr(after.photo, "id", None) == before_photo or _REPAIR_303_CREDIT not in (getattr(after, "raw_text", "") or ""):
+            raise RuntimeError("News photo repair 303: replacement verification failed")
+        await asyncio.to_thread(_mark, catalog, _REPAIR_303_SLOT, "repair", caption, 303, [_REPAIR_303_ARTICLE, _REPAIR_303_PHOTO, "media_hash:" + hashlib.sha256(image.getvalue()).hexdigest()])
+        log.info("Samui News post 303 real source photo replaced and verified")
+    finally:
+        await client.disconnect()
+
+
 def ensure_started(catalog):
     global _STARTED
     with _LOCK:
@@ -816,6 +861,10 @@ def ensure_started(catalog):
             asyncio.run(_publish_manual_weather(catalog))
         except Exception:
             log.exception("Samui News manual weather publication failed; regular scheduler continues")
+        try:
+            asyncio.run(_repair_post_303(catalog))
+        except Exception:
+            log.exception("Samui News post 303 photo repair failed; scheduler continues")
         last_scan_hour = None
         while True:
             try:
